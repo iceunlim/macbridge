@@ -1,0 +1,5 @@
+# MacBridge 公网中继。
+# TLS 在此终结；macbridge-relay 读取 /etc/macbridge/relay.json，监听 127.0.0.1:8443。
+sync.yourdomain.com {
+    reverse_proxy 127.0.0.1:8443
+}

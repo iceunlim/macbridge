@@ -1,0 +1,16 @@
+# Go builds
+/bin/
+*.out
+
+# SwiftPM & macOS App bundle builds
+macos-agent/.build/
+macos-agent/dist/
+macos-agent/.swiftpm/
+
+# Local secrets & runtime configs
+relay.json
+config.json
+*.key
+
+# macOS junk
+.DS_Store

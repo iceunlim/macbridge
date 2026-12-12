@@ -1,0 +1,14 @@
+[Unit]
+Description=MacBridge Linux Client Daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# 配置目录 ~/.config/macbridge/，本地 IPC 为 $XDG_RUNTIME_DIR/macbridge-clip.sock
+ExecStart=%h/.local/bin/macbridge-linux run
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

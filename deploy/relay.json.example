@@ -1,0 +1,10 @@
+{
+  "_comment": "安装为 /etc/macbridge/relay.json。macbridge-relay 会忽略未知字段。",
+  "listen": "127.0.0.1:8443",
+  "pairs": {
+    "default": {
+      "mac": "<PASTE_MAC_ED25519_PUBLIC_KEY_BASE64>",
+      "linux": "<PASTE_FEDORA_ED25519_PUBLIC_KEY_BASE64>"
+    }
+  }
+}
