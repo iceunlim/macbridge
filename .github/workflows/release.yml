@@ -226,9 +226,17 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Download client archives
+      - name: Download Linux archives
         uses: actions/download-artifact@v8
         with:
+          pattern: linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download Mac archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: macos_*
           path: dist
           merge-multiple: true
 
