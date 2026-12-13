@@ -240,6 +240,7 @@ func (c *BridgeClient) handleE2EEHello(env protocol.Envelope) error {
 		Role:      protocol.RoleLinux,
 		Ephemeral: base64.StdEncoding.EncodeToString(myEK.PublicKey().Bytes()),
 		Signature: c.identity.SignHandshake(env.SessionID, protocol.RoleLinux, myEK.PublicKey().Bytes()),
+		DeviceID:  c.identity.DeviceID(),
 	}
 
 	c.mu.Lock()
@@ -302,6 +303,7 @@ func (c *BridgeClient) SendPayload(p *protocol.Payload) error {
 	if err != nil {
 		return err
 	}
+	env.DeviceID = c.identity.DeviceID()
 	select {
 	case sendCh <- env:
 		return nil

@@ -11,18 +11,23 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/iceunlim/macbridge/internal/protocol"
 )
 
 // IPCMessage 是 Fedora Daemon 与 GNOME Shell 扩展之间 NDJSON 本地通信的协议帧。
 type IPCMessage struct {
-	Type       string `json:"type"` // clip_changed | set_clip | status | control
-	MIME       string `json:"mime,omitempty"`
-	DataB64    string `json:"data_b64,omitempty"`
-	Text       string `json:"text,omitempty"`
-	Action     string `json:"action,omitempty"`
-	Connected  bool   `json:"connected,omitempty"`
-	PeerOnline bool   `json:"peer_online,omitempty"`
-	Paused     bool   `json:"paused,omitempty"`
+	Type        string                   `json:"type"` // clip_changed | set_clip | status | control | config | config_update
+	MIME        string                   `json:"mime,omitempty"`
+	DataB64     string                   `json:"data_b64,omitempty"`
+	Text        string                   `json:"text,omitempty"`
+	Action      string                   `json:"action,omitempty"`
+	Connected   bool                     `json:"connected,omitempty"`
+	PeerOnline  bool                     `json:"peer_online,omitempty"`
+	Paused      bool                     `json:"paused,omitempty"`
+	RelayURL    string                   `json:"relay_url,omitempty"`
+	AutoCopyOTP *bool                    `json:"auto_copy_otp,omitempty"`
+	Settings    *protocol.SharedSettings `json:"settings,omitempty"`
 }
 
 // IPCServer 管理本地 Unix Domain Socket（0600），服务 GNOME Shell 剪贴板扩展。
@@ -34,6 +39,7 @@ type IPCServer struct {
 	mu         sync.Mutex
 	clients    map[net.Conn]struct{}
 	lastStatus IPCMessage
+	lastConfig *IPCMessage
 }
 
 func DefaultSocketPath() string {
@@ -110,10 +116,14 @@ func (s *IPCServer) handleConn(ctx context.Context, conn net.Conn) {
 	s.mu.Lock()
 	s.clients[conn] = struct{}{}
 	status := s.lastStatus
+	config := s.lastConfig
 	s.mu.Unlock()
 
 	s.logger.Info("GNOME extension connected to local IPC")
 	_ = writeIPC(conn, status)
+	if config != nil {
+		_ = writeIPC(conn, *config)
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -145,6 +155,9 @@ func (s *IPCServer) Broadcast(msg IPCMessage) {
 	s.mu.Lock()
 	if msg.Type == "status" {
 		s.lastStatus = msg
+	}
+	if msg.Type == "config" {
+		s.lastConfig = &msg
 	}
 	conns := make([]net.Conn, 0, len(s.clients))
 	for c := range s.clients {

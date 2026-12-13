@@ -250,42 +250,32 @@ import TypedStreamUnarchiver
     #expect(decoded.enable_clipboard == true)
     #expect(decoded.enable_sms == true)
     #expect(decoded.enable_calls == true)
-    #expect(decoded.enable_notifications == true)
-    #expect(decoded.only_iphone_notifications == true)
-    #expect(decoded.blocked_notification_bundles == ["com.apple.MobileSMS"])
-    #expect(decoded.allowed_notification_bundles == nil)
     #expect(decoded.max_clip_bytes == ProtocolConst.maxClipboardBytes)
-    #expect(decoded.ignored_apps.contains("com.apple.Passwords"))
-    #expect(decoded.app_name_overrides.isEmpty)
     #expect(decoded.otp_keywords == nil)
     #expect(decoded.otp_patterns == [])
     #expect(decoded.otp_excluded_numbers == [])
 
     let explicit = """
-    {"relay_url":"wss://relay.example","pair_id":"p","peer_pub":"k","enable_sms":false,"enable_clipboard":true,"allowed_notification_bundles":["com.tencent.xin"]}
+    {"relay_url":"wss://relay.example","pair_id":"p","peer_pub":"k","enable_sms":false,"enable_clipboard":true}
     """
     let narrowed = try JSONDecoder().decode(AgentConfig.self, from: Data(explicit.utf8))
     #expect(narrowed.enable_sms == false)
     #expect(narrowed.enable_clipboard == true)
     #expect(narrowed.enable_calls == true)
-    #expect(narrowed.allowed_notification_bundles == ["com.tencent.xin"])
 
     let encoded = try JSONEncoder().encode(decoded)
     let roundTrip = try JSONDecoder().decode(AgentConfig.self, from: encoded)
-    #expect(roundTrip.enable_notifications == true)
-    #expect(roundTrip.blocked_notification_bundles == ["com.apple.MobileSMS"])
     #expect(roundTrip.otp_keywords == nil)
     #expect(roundTrip.otp_patterns == [])
     #expect(roundTrip.otp_excluded_numbers == [])
 
     let custom = """
-    {"relay_url":"wss://relay.example","pair_id":"p","peer_pub":"k","otp_keywords":["暗语"],"otp_patterns":["标记([0-9]{4})"],"otp_excluded_numbers":["95588"],"app_name_overrides":{"com.example.App":"示例"}}
+    {"relay_url":"wss://relay.example","pair_id":"p","peer_pub":"k","otp_keywords":["暗语"],"otp_patterns":["标记([0-9]{4})"],"otp_excluded_numbers":["95588"]}
     """
     let configured = try JSONDecoder().decode(AgentConfig.self, from: Data(custom.utf8))
     #expect(configured.otp_keywords == ["暗语"])
     #expect(configured.otp_patterns == ["标记([0-9]{4})"])
     #expect(configured.otp_excluded_numbers == ["95588"])
-    #expect(configured.app_name_overrides["com.example.App"] == "示例")
 }
 
 @Test func contactLookupRetriesAfterFailureAndRefreshesOnTTLOrAuthorization() {

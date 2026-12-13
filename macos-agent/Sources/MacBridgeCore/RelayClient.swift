@@ -17,16 +17,17 @@ public struct BridgeStatus: Sendable, Equatable {
 public final class RelayClient: @unchecked Sendable {
     private let config: AgentConfig
     private let identity: IdentityKeyPair
-    private let peerPub: Curve25519.Signing.PublicKey
     private let onPayload: @Sendable (Payload) -> Void
     private let onStatusChange: @Sendable (BridgeStatus) -> Void
+    private let onSessionReady: @Sendable (String) -> Void
+    private let linuxKeys: [String: Curve25519.Signing.PublicKey]
 
     private let lock = NSLock()
     private var running = false
     private var task: URLSessionWebSocketTask?
-    private var pendingSessionID: String?
-    private var pendingEphemeral: Curve25519.KeyAgreement.PrivateKey?
-    private var cipher: SessionCipher?
+    private var pendingBySession: [String: (deviceID: String, ephemeral: Curve25519.KeyAgreement.PrivateKey)] = [:]
+    private var ciphers: [String: SessionCipher] = [:]
+    private var onlineLinux: Set<String> = []
     private var status = BridgeStatus()
     private var backoffIndex = 0
 
@@ -38,13 +39,20 @@ public final class RelayClient: @unchecked Sendable {
         config: AgentConfig,
         identity: IdentityKeyPair,
         onPayload: @escaping @Sendable (Payload) -> Void,
-        onStatusChange: @escaping @Sendable (BridgeStatus) -> Void
+        onStatusChange: @escaping @Sendable (BridgeStatus) -> Void,
+        onSessionReady: @escaping @Sendable (String) -> Void = { _ in }
     ) throws {
         self.config = config
         self.identity = identity
-        self.peerPub = try IdentityKeyPair.parsePublicKey(base64: config.peer_pub)
         self.onPayload = onPayload
         self.onStatusChange = onStatusChange
+        self.onSessionReady = onSessionReady
+        var keys: [String: Curve25519.Signing.PublicKey] = [:]
+        for raw in config.pinnedLinuxKeys() {
+            let pub = try IdentityKeyPair.parsePublicKey(base64: raw)
+            keys[IdentityKeyPair.deviceID(fromPublicKey: pub.rawRepresentation)] = pub
+        }
+        self.linuxKeys = keys
 
         let sessionCfg = URLSessionConfiguration.default
         sessionCfg.waitsForConnectivity = true
@@ -68,28 +76,31 @@ public final class RelayClient: @unchecked Sendable {
         running = false
         let t = task
         task = nil
-        cipher = nil
-        pendingSessionID = nil
-        pendingEphemeral = nil
-        let pt = pingTimer
+        dropAllLinuxSessions()
+        pingTimer?.cancel()
         pingTimer = nil
         lock.unlock()
 
-        pt?.cancel()
         t?.cancel(with: .normalClosure, reason: nil)
         updateStatus(BridgeStatus())
     }
 
-    public func sendPayload(_ payload: Payload) {
+    /// onlyDeviceID 有值时只发给这一台，用于把当前剪贴板补给后上线的 Linux。
+    public func sendPayload(_ payload: Payload, exceptDeviceID: String? = nil, onlyDeviceID: String? = nil) {
         guard let plain = try? JSONEncoder().encode(payload) else { return }
         lock.lock()
-        let activeCipher = cipher
+        let sessions = ciphers
         let activeTask = task
         lock.unlock()
 
-        guard let activeCipher, let activeTask else { return }
-        guard let env = try? activeCipher.seal(plain) else { return }
-        sendEnvelope(env, over: activeTask)
+        guard let activeTask, !sessions.isEmpty else { return }
+        for (deviceID, activeCipher) in sessions {
+            if let onlyDeviceID, deviceID != onlyDeviceID { continue }
+            if deviceID == exceptDeviceID { continue }
+            guard var env = try? activeCipher.seal(plain) else { continue }
+            env.to = deviceID
+            sendEnvelope(env, over: activeTask)
+        }
     }
 
     private func connectNow() {
@@ -110,9 +121,7 @@ public final class RelayClient: @unchecked Sendable {
 
         lock.lock()
         task = wsTask
-        cipher = nil
-        pendingSessionID = nil
-        pendingEphemeral = nil
+        dropAllLinuxSessions()
         lock.unlock()
 
         wsTask.resume()
@@ -163,24 +172,34 @@ public final class RelayClient: @unchecked Sendable {
             let peerOnline = env.peer_online ?? false
             log("connected to relay, peer_online=\(peerOnline)")
             updateStatus(BridgeStatus(connected: true, peerOnline: peerOnline, e2eeReady: false))
-            if peerOnline {
-                initiateE2EEHandshake(over: wsTask)
-            }
 
         case ProtocolConst.opPeerStatus:
+            let deviceID = env.device_id ?? ""
             let peerOnline = env.peer_online ?? false
-            log("peer_status changed: peer_online=\(peerOnline)")
-            if peerOnline {
-                updateStatus(BridgeStatus(connected: true, peerOnline: true, e2eeReady: false))
-                initiateE2EEHandshake(over: wsTask)
-            } else {
-                lock.lock()
-                cipher = nil
-                pendingSessionID = nil
-                pendingEphemeral = nil
+            log("peer_status device=\(deviceID) online=\(peerOnline)")
+            var handshakeDevice: String?
+            lock.lock()
+            if deviceID.isEmpty || linuxKeys[deviceID] == nil {
+                if deviceID.isEmpty && !peerOnline {
+                    dropAllLinuxSessions()
+                }
                 lock.unlock()
-                updateStatus(BridgeStatus(connected: true, peerOnline: false, e2eeReady: false))
+                refreshPresence()
+                return
             }
+            if peerOnline {
+                onlineLinux.insert(deviceID)
+                handshakeDevice = deviceID
+            } else {
+                onlineLinux.remove(deviceID)
+                ciphers[deviceID] = nil
+                pendingBySession = pendingBySession.filter { $0.value.deviceID != deviceID }
+            }
+            lock.unlock()
+            if let handshakeDevice {
+                initiateE2EEHandshake(with: handshakeDevice, over: wsTask)
+            }
+            refreshPresence()
 
         case ProtocolConst.opE2EEHelloAck:
             handleHandshakeAck(env)
@@ -193,7 +212,7 @@ public final class RelayClient: @unchecked Sendable {
         }
     }
 
-    private func initiateE2EEHandshake(over wsTask: URLSessionWebSocketTask) {
+    private func initiateE2EEHandshake(with deviceID: String, over wsTask: URLSessionWebSocketTask) {
         let sessionID = UUID().uuidString.lowercased()
         let ek = Curve25519.KeyAgreement.PrivateKey()
         let ekPubRaw = ek.publicKey.rawRepresentation
@@ -202,13 +221,12 @@ public final class RelayClient: @unchecked Sendable {
         }
 
         lock.lock()
-        pendingSessionID = sessionID
-        pendingEphemeral = ek
-        cipher = nil
+        pendingBySession[sessionID] = (deviceID, ek)
         lock.unlock()
 
         let hello = Envelope(
             op: ProtocolConst.opE2EEHello,
+            to: deviceID,
             role: ProtocolConst.roleMac,
             sig: sig,
             session_id: sessionID,
@@ -227,22 +245,31 @@ public final class RelayClient: @unchecked Sendable {
         }
 
         lock.lock()
-        guard sid == pendingSessionID, let myEK = pendingEphemeral else {
+        guard let pending = pendingBySession[sid] else {
             lock.unlock()
             return
         }
+        // 带了 device_id 就必须是这次握手的那台，避免把应答记到另一台 Linux 上。
+        if let claimed = env.device_id, !claimed.isEmpty, claimed != pending.deviceID {
+            lock.unlock()
+            log("e2ee_hello_ack device_id \(claimed) does not match pending \(pending.deviceID)")
+            return
+        }
+        pendingBySession[sid] = nil
+        let peerKey = linuxKeys[pending.deviceID]
         lock.unlock()
+        guard let peerKey else { return }
 
         do {
             try IdentityKeyPair.verifyHandshake(
-                peerPub: peerPub,
+                peerPub: peerKey,
                 sessionID: sid,
                 role: ProtocolConst.roleLinux,
                 ekPub: peerEKPub,
                 sigBase64: sig
             )
             let keys = try KeyDerivation.deriveSessionKeys(
-                myPrivateKey: myEK,
+                myPrivateKey: pending.ephemeral,
                 peerPublicKeyBytes: peerEKPub,
                 sessionID: sid
             )
@@ -253,25 +280,32 @@ public final class RelayClient: @unchecked Sendable {
                 linuxToMacKey: keys.linuxToMac
             )
             lock.lock()
-            cipher = newCipher
-            pendingEphemeral = nil
+            ciphers[pending.deviceID] = newCipher
             lock.unlock()
 
-            log("E2EE session established: \(sid)")
-            updateStatus(BridgeStatus(connected: true, peerOnline: true, e2eeReady: true))
+            log("E2EE session established with \(pending.deviceID): \(sid)")
+            refreshPresence()
+            onSessionReady(pending.deviceID)
         } catch {
             log("rejected invalid e2ee_hello_ack: \(error)")
         }
     }
 
     private func handleRelayData(_ env: Envelope) {
+        guard let deviceID = env.device_id, !deviceID.isEmpty else {
+            log("relay_data missing device_id")
+            return
+        }
         lock.lock()
-        let activeCipher = cipher
+        let chosen = ciphers[deviceID]
         lock.unlock()
-        guard let activeCipher else { return }
+        guard let chosen else {
+            log("relay_data has no session for \(deviceID)")
+            return
+        }
 
         do {
-            let plain = try activeCipher.open(env)
+            let plain = try chosen.open(env)
             let payload = try JSONDecoder().decode(Payload.self, from: plain)
             onPayload(payload)
         } catch {
@@ -316,9 +350,7 @@ public final class RelayClient: @unchecked Sendable {
             return
         }
         task = nil
-        cipher = nil
-        pendingSessionID = nil
-        pendingEphemeral = nil
+        dropAllLinuxSessions()
         pingTimer?.cancel()
         pingTimer = nil
         let shouldReconnect = running
@@ -335,6 +367,21 @@ public final class RelayClient: @unchecked Sendable {
                 self?.connectNow()
             }
         }
+    }
+
+    /// 清空全部 Linux 会话。调用方必须已持有 lock。
+    private func dropAllLinuxSessions() {
+        ciphers = [:]
+        pendingBySession = [:]
+        onlineLinux = []
+    }
+
+    private func refreshPresence() {
+        lock.lock()
+        let ready = !ciphers.isEmpty
+        let online = !onlineLinux.isEmpty || ready
+        lock.unlock()
+        updateStatus(BridgeStatus(connected: true, peerOnline: online, e2eeReady: ready))
     }
 
     private func updateStatus(_ next: BridgeStatus) {

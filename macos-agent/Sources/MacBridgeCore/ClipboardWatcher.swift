@@ -25,7 +25,7 @@ public final class ClipboardWatcher: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var lastChangeCount: Int = -1
     private var paused: Bool = false
-    private var injectedHashes: [String: Date] = [:]
+    private var injected = InjectionWindow()
 
     public init(
         ignoredBundleIDs: [String],
@@ -74,33 +74,57 @@ public final class ClipboardWatcher: @unchecked Sendable {
         t?.cancel()
     }
 
-    /// 将来自 Fedora 的剪贴板内容写入本地 NSPasteboard，并登记防回环哈希。
-    public func applyRemote(mime: String, text: String?, rawBytes: Data) {
-        guard !rawBytes.isEmpty, rawBytes.count <= maxBytes else { return }
-        let hash = KeyDerivation.sha256Hex(rawBytes)
-
-        lock.lock()
-        let now = Date()
-        cleanupInjectedLocked(now: now)
-        injectedHashes[hash] = now.addingTimeInterval(3.0)
-        lock.unlock()
-
-        DispatchQueue.main.async { [weak self] in
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            if mime.hasPrefix("text/"), let str = text ?? String(data: rawBytes, encoding: .utf8) {
-                pb.setString(str, forType: .string)
-            } else if mime == "image/png" {
-                pb.setData(rawBytes, forType: .png)
-            } else if mime == "image/jpeg", let img = NSImage(data: rawBytes), let tiff = img.tiffRepresentation {
-                pb.setData(tiff, forType: .tiff)
-            }
-            if let self {
-                self.lock.lock()
-                self.lastChangeCount = pb.changeCount
-                self.lock.unlock()
-            }
+    /// 把其他设备的剪贴板写入本机，让通用剪贴板可以带到 iPhone / iPad。
+    /// 图片统一写成 PNG。同一内容在抑制窗口内返回 false，调用方不要再转发给其他 Linux。
+    @discardableResult
+    public func applyRemote(mime: String, text: String?, rawBytes: Data) -> Bool {
+        guard !rawBytes.isEmpty, rawBytes.count <= maxBytes else { return false }
+        let write = { self.writeRemote(mime: mime, text: text, rawBytes: rawBytes) }
+        if Thread.isMainThread {
+            return write()
         }
+        return DispatchQueue.main.sync(execute: write)
+    }
+
+    private func writeRemote(mime: String, text: String?, rawBytes: Data) -> Bool {
+        let originalHash = KeyDerivation.sha256Hex(rawBytes)
+        let now = Date()
+        lock.lock()
+        if injected.seen(originalHash, now: now) {
+            lock.unlock()
+            return false
+        }
+        let pb = NSPasteboard.general
+        var writtenHash = originalHash
+        if mime.hasPrefix("text/"), let str = text ?? String(data: rawBytes, encoding: .utf8) {
+            pb.clearContents()
+            pb.setString(str, forType: .string)
+            writtenHash = KeyDerivation.sha256Hex(Data(str.utf8))
+        } else if let png = pngBytes(mime: mime, rawBytes: rawBytes) {
+            pb.clearContents()
+            pb.setData(png, forType: .png)
+            writtenHash = KeyDerivation.sha256Hex(png)
+        } else {
+            lock.unlock()
+            return false
+        }
+        injected.remember([originalHash, writtenHash], now: now)
+        lastChangeCount = pb.changeCount
+        lock.unlock()
+        return true
+    }
+
+    private func pngBytes(mime: String, rawBytes: Data) -> Data? {
+        if mime == "image/png" {
+            return rawBytes
+        }
+        guard mime == "image/jpeg",
+              let rep = NSBitmapImageRep(data: rawBytes),
+              let png = rep.representation(using: .png, properties: [:]),
+              !png.isEmpty else {
+            return nil
+        }
+        return png
     }
 
     private func pollPasteboard() {
@@ -182,7 +206,7 @@ public final class ClipboardWatcher: @unchecked Sendable {
             )
         }
 
-        if let png = pb.data(forType: .png), !png.isEmpty, png.count <= maxBytes {
+        if let png = pb.data(forType: .png) ?? jpegPasteboardPNG(pb), !png.isEmpty, png.count <= maxBytes {
             return ClipboardContent(
                 mime: "image/png",
                 rawBytes: png,
@@ -209,18 +233,52 @@ public final class ClipboardWatcher: @unchecked Sendable {
         return nil
     }
 
+    /// 剪贴板只有 JPEG 时转成 PNG 再发出，和写入远端图片时用的是同一种字节。
+    private func jpegPasteboardPNG(_ pb: NSPasteboard) -> Data? {
+        guard let jpeg = pb.data(forType: NSPasteboard.PasteboardType("public.jpeg")) else { return nil }
+        return pngBytes(mime: "image/jpeg", rawBytes: jpeg)
+    }
+
     private func isRecentlyInjected(hash: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        let now = Date()
-        cleanupInjectedLocked(now: now)
-        if let exp = injectedHashes[hash], now < exp {
-            return true
+        return injected.seen(hash, now: Date())
+    }
+}
+
+/// 后上线的设备要拿到当前这份剪贴板。内容若正是它自己复制的，改成 Mac 作为来源，避免被来源过滤丢掉。
+public enum ClipboardReplay {
+    public static func forDevice(_ last: Payload?, deviceID: String, localDeviceID: String) -> Payload? {
+        guard var payload = last, payload.type == ProtocolConst.msgTypeClipboard, var clip = payload.clipboard else {
+            return nil
         }
-        return false
+        if clip.origin_device_id == deviceID {
+            clip.origin_device_id = localDeviceID
+        }
+        payload.clipboard = clip
+        return payload
+    }
+}
+
+/// 记下刚写入的剪贴板哈希。窗口内的相同内容不再当作新复制，用来打断设备之间的回环。
+struct InjectionWindow {
+    var ttl: TimeInterval = 3
+    private var expiry: [String: Date] = [:]
+
+    func seen(_ hash: String, now: Date) -> Bool {
+        guard let exp = expiry[hash] else { return false }
+        return now < exp
     }
 
-    private func cleanupInjectedLocked(now: Date) {
-        injectedHashes = injectedHashes.filter { _, exp in now < exp }
+    mutating func remember(_ hashes: [String], now: Date) {
+        prune(now)
+        let exp = now.addingTimeInterval(ttl)
+        for hash in hashes where !hash.isEmpty {
+            expiry[hash] = exp
+        }
+    }
+
+    private mutating func prune(_ now: Date) {
+        expiry = expiry.filter { now < $0.value }
     }
 }

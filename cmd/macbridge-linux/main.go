@@ -31,6 +31,23 @@ func configFilePath(dir string) string {
 	return filepath.Join(dir, "config.json")
 }
 
+func saveAutoCopy(path string, enabled bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var cfg linux.ClientConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return
+	}
+	cfg.AutoCopyOTP = enabled
+	encoded, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, append(encoded, '\n'), 0o600)
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		printUsage()
@@ -116,6 +133,10 @@ func runPair(cfgDir string, args []string, logger *slog.Logger) {
 			logger.Error("invalid pairing code", "err", err)
 			os.Exit(1)
 		}
+		if b.PeerRole != protocol.RoleMac {
+			logger.Error("pairing code must come from the Mac", "role", b.PeerRole)
+			os.Exit(1)
+		}
 		cfg = linux.ClientConfig{
 			RelayURL:   b.RelayURL,
 			PairID:     b.PairID,
@@ -186,6 +207,24 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 	if maxClip <= 0 {
 		maxClip = protocol.MaxClipboardBytes
 	}
+	var maxClipN atomic.Int64
+	maxClipN.Store(int64(maxClip))
+	var clipEnabled atomic.Bool
+	clipEnabled.Store(true)
+	var autoCopy atomic.Bool
+	autoCopy.Store(cfg.AutoCopyOTP)
+	settingsHub := &linux.SettingsHub{}
+	settingsPath := filepath.Join(cfgDir, "shared-settings.json")
+	settingsHub.Load(settingsPath)
+	applyShared := func(settings protocol.SharedSettings) {
+		clipEnabled.Store(settings.EnableClipboard)
+		if settings.MaxClipBytes > 0 {
+			maxClipN.Store(int64(settings.MaxClipBytes))
+		}
+	}
+	if settings, ok := settingsHub.Current(); ok {
+		applyShared(settings)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -215,10 +254,39 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 			})
 		}
 	}
+	broadcastConfig := func() {
+		if ipc == nil {
+			return
+		}
+		settings, ok := settingsHub.Current()
+		if !ok {
+			return
+		}
+		auto := autoCopy.Load()
+		ipc.Broadcast(linux.IPCMessage{
+			Type:        "config",
+			RelayURL:    cfg.RelayURL,
+			AutoCopyOTP: &auto,
+			Settings:    &settings,
+		})
+	}
+	sendSettings := func(settings protocol.SharedSettings) {
+		if client == nil {
+			return
+		}
+		_ = client.SendPayload(&protocol.Payload{
+			Type:      protocol.MsgTypeSettingsUpdate,
+			Timestamp: time.Now().Unix(),
+			Settings:  &settings,
+		})
+	}
 
-	injectLocalText := func(text string) {
+	// share 为真时，这次写入就是用户复制，进入所有设备共用的剪贴板。
+	// 自动复制验证码不分享，避免一条短信盖掉 iPhone 和其他 Linux 上正在用的内容。
+	injectLocalText := func(text string, share bool) {
 		rawBytes := []byte(text)
-		guard.MarkInjected(protocol.SHA256Hex(rawBytes))
+		hash := protocol.SHA256Hex(rawBytes)
+		guard.MarkInjected(hash)
 		if ipc != nil {
 			ipc.Broadcast(linux.IPCMessage{
 				Type:    "set_clip",
@@ -227,11 +295,24 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 				DataB64: base64.StdEncoding.EncodeToString(rawBytes),
 			})
 		}
+		if !share || paused.Load() || !clipEnabled.Load() || client == nil {
+			return
+		}
+		_ = client.SendPayload(&protocol.Payload{
+			Type:      protocol.MsgTypeClipboard,
+			Timestamp: time.Now().Unix(),
+			Clipboard: &protocol.ClipboardSync{
+				OriginDeviceID: id.DeviceID(),
+				MIME:           "text/plain;charset=utf-8",
+				SHA256:         hash,
+				Text:           text,
+			},
+		})
 	}
 
 	notifier := linux.NewNotifier(logger, func(otp string) {
 		logger.Info("copying OTP to clipboard from notification action")
-		injectLocalText(otp)
+		injectLocalText(otp, true)
 	})
 	notifier.Start(ctx)
 
@@ -244,8 +325,28 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 				logger.Info("clipboard sync pause toggled", "paused", next)
 				broadcastStatus()
 			}
+			if msg.Action == "get_config" {
+				broadcastConfig()
+			}
+		case "config_update":
+			changed := false
+			if msg.AutoCopyOTP != nil {
+				autoCopy.Store(*msg.AutoCopyOTP)
+				saveAutoCopy(*cfgPath, *msg.AutoCopyOTP)
+				changed = true
+			}
+			if msg.Settings != nil {
+				settingsHub.OnLocal(*msg.Settings)
+				settingsHub.Save(settingsPath)
+				sendSettings(*msg.Settings)
+				applyShared(*msg.Settings)
+				changed = true
+			}
+			if changed {
+				broadcastConfig()
+			}
 		case "clip_changed":
-			if paused.Load() || client == nil {
+			if paused.Load() || !clipEnabled.Load() || client == nil {
 				return
 			}
 			var rawBytes []byte
@@ -270,7 +371,7 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 				}
 				rawBytes = b
 			}
-			if len(rawBytes) == 0 || len(rawBytes) > maxClip {
+			if len(rawBytes) == 0 || len(rawBytes) > int(maxClipN.Load()) {
 				return
 			}
 			hash := protocol.SHA256Hex(rawBytes)
@@ -300,10 +401,46 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 		}
 	})
 
+	focus := linux.NewFocusSync(filepath.Join(cfgDir, "focus-latch.json"), logger)
+	broadcastConfig()
+	go func() {
+		if err := focus.Run(ctx); err != nil && ctx.Err() == nil {
+			logger.Warn("gnome do not disturb watch stopped", "err", err)
+		}
+	}()
+
 	client, err = linux.NewBridgeClient(cfg, id, logger, func(p *protocol.Payload) {
 		switch p.Type {
+		case protocol.MsgTypeDoNotDisturb:
+			if p.DND != nil {
+				logger.Info("dnd state from Mac", "enabled", p.DND.Enabled)
+				focus.HandleMac(ctx, p.DND.Enabled)
+			}
+			return
+		case protocol.MsgTypeSettingsSync:
+			if p.Settings == nil {
+				return
+			}
+			apply, sendLocal := settingsHub.OnMac(*p.Settings)
+			if sendLocal {
+				if pending, ok := settingsHub.Pending(); ok {
+					sendSettings(pending)
+				}
+			}
+			if apply {
+				applyShared(*p.Settings)
+				settingsHub.Save(settingsPath)
+				broadcastConfig()
+				logger.Info("applied settings from Mac", "clipboard", p.Settings.EnableClipboard, "patterns", len(p.Settings.OTPPatterns))
+			}
+			return
 		case protocol.MsgTypeClipboard:
-			if paused.Load() || p.Clipboard == nil || p.Clipboard.OriginDeviceID == id.DeviceID() {
+			origin := ""
+			if p.Clipboard != nil {
+				origin = p.Clipboard.OriginDeviceID
+			}
+			if paused.Load() || !clipEnabled.Load() || p.Clipboard == nil || origin == id.DeviceID() {
+				logger.Debug("ignored clipboard", "paused", paused.Load(), "enabled", clipEnabled.Load(), "origin", origin)
 				return
 			}
 			var rawBytes []byte
@@ -316,7 +453,7 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 				}
 				rawBytes = b
 			}
-			if len(rawBytes) == 0 || len(rawBytes) > maxClip {
+			if len(rawBytes) == 0 || len(rawBytes) > int(maxClipN.Load()) {
 				return
 			}
 			hash := protocol.SHA256Hex(rawBytes)
@@ -331,24 +468,24 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 
 		case protocol.MsgTypeSMS:
 			if p.SMS != nil {
+				logger.Info("received sms", "id", p.SMS.MessageID)
 				notifier.NotifySMS(p.SMS)
-				if code := linux.ShouldAutoCopyOTP(cfg.AutoCopyOTP, p.SMS); code != "" {
-					injectLocalText(code)
+				if code := linux.ShouldAutoCopyOTP(autoCopy.Load(), p.SMS); code != "" {
+					injectLocalText(code, false)
 				}
 			}
 		case protocol.MsgTypeCall:
 			if p.Call != nil {
+				logger.Info("received call", "id", p.Call.CallID, "state", p.Call.State)
 				notifier.NotifyCall(p.Call)
-			}
-		case protocol.MsgTypeAppNotification:
-			if p.AppNotification != nil {
-				notifier.NotifyApp(p.AppNotification)
 			}
 		}
 	}, func(connected, peerOnline bool) {
 		lastConnected.Store(connected)
 		lastPeerOnline.Store(peerOnline)
 		broadcastStatus()
+		// 对端在线只说明中继看见了 Mac，端到端会话还没建立。
+		// 待提交的本地修改等 Mac 的 settings_sync 到达后再回推。
 	})
 	if err != nil {
 		logger.Error("init bridge client failed", "err", err)

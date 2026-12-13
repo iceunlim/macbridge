@@ -38,11 +38,6 @@ import Testing
         enable_clipboard: false,
         enable_sms: false,
         enable_calls: true,
-        enable_notifications: false,
-        only_iphone_notifications: false,
-        blocked_notification_bundles: ["com.example.block"],
-        allowed_notification_bundles: ["com.example.allow"],
-        app_name_overrides: ["com.example.App": "示例"],
         otp_keywords: ["暗语"],
         otp_patterns: ["标记([0-9]{4})"],
         otp_excluded_numbers: ["95588"]
@@ -58,11 +53,6 @@ import Testing
     #expect(loaded.enable_clipboard == false)
     #expect(loaded.enable_sms == false)
     #expect(loaded.enable_calls == true)
-    #expect(loaded.enable_notifications == false)
-    #expect(loaded.only_iphone_notifications == false)
-    #expect(loaded.blocked_notification_bundles == ["com.example.block"])
-    #expect(loaded.allowed_notification_bundles == ["com.example.allow"])
-    #expect(loaded.app_name_overrides == ["com.example.App": "示例"])
     #expect(loaded.otp_keywords == ["暗语"])
     #expect(loaded.otp_patterns == ["标记([0-9]{4})"])
     #expect(loaded.otp_excluded_numbers == ["95588"])
@@ -88,13 +78,8 @@ import Testing
     #expect(decoded.enable_clipboard == true)
     #expect(decoded.enable_sms == true)
     #expect(decoded.enable_calls == true)
-    #expect(decoded.enable_notifications == true)
-    #expect(decoded.only_iphone_notifications == true)
     #expect(decoded.ignored_apps == AgentConfig.defaultIgnoredApps)
-    #expect(decoded.blocked_notification_bundles == AgentConfig.defaultBlockedNotificationBundles)
     #expect(decoded.max_clip_bytes == ProtocolConst.maxClipboardBytes)
-    #expect(decoded.allowed_notification_bundles == nil)
-    #expect(decoded.app_name_overrides.isEmpty)
     #expect(decoded.otp_keywords == nil)
     #expect(decoded.otp_patterns == [])
     #expect(decoded.otp_excluded_numbers == [])

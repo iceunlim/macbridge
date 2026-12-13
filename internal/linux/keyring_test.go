@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -85,5 +86,8 @@ func TestMissingSecretIsNotTreatedAsUnavailableService(t *testing.T) {
 	}
 	if secretServiceUnavailable(dbus.Error{Name: "org.freedesktop.DBus.Error.AccessDenied"}) {
 		t.Fatal("access denied must not fall back")
+	}
+	if !secretServiceUnavailable(&exec.Error{Name: "dbus-launch", Err: exec.ErrNotFound}) {
+		t.Fatal("missing dbus-launch should fall back to the key file")
 	}
 }

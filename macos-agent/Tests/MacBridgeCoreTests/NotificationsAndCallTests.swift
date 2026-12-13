@@ -17,19 +17,12 @@ private func waitUntil(_ condition: @Sendable () -> Bool) async -> Bool {
 
 private final class CaptureBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var notes: [AppNotification] = []
-    private var calls: [(String, String?, String?, String?)] = []
+    private var calls: [CallEvent] = []
     private var health: [ModuleHealth] = []
 
-    func addNote(_ note: AppNotification) {
+    func addCall(_ event: CallEvent) {
         lock.lock()
-        notes.append(note)
-        lock.unlock()
-    }
-
-    func addCall(_ bundleID: String, _ title: String?, _ subtitle: String?, _ body: String?) {
-        lock.lock()
-        calls.append((bundleID, title, subtitle, body))
+        calls.append(event)
         lock.unlock()
     }
 
@@ -39,13 +32,7 @@ private final class CaptureBox: @unchecked Sendable {
         lock.unlock()
     }
 
-    func notesSnapshot() -> [AppNotification] {
-        lock.lock()
-        defer { lock.unlock() }
-        return notes
-    }
-
-    func callsSnapshot() -> [(String, String?, String?, String?)] {
+    func callsSnapshot() -> [CallEvent] {
         lock.lock()
         defer { lock.unlock() }
         return calls
@@ -196,20 +183,15 @@ private final class UsernotedFixture {
 private func makeWatcher(
     fixture: UsernotedFixture,
     box: CaptureBox,
-    onlyIPhoneNotifications: Bool = true,
-    appNameOverrides: [String: String] = [:],
     pollInterval: TimeInterval = 0.05,
     standbyRetryInterval: TimeInterval = 0.1
 ) -> NotificationsWatcher {
     NotificationsWatcher(
         databasePath: fixture.databasePath,
         ncprefsPath: fixture.ncprefsPath,
-        onlyIPhoneNotifications: onlyIPhoneNotifications,
-        appNameOverrides: appNameOverrides,
         pollInterval: pollInterval,
         standbyRetryInterval: standbyRetryInterval,
-        onNotification: { box.addNote($0) },
-        onCallNotification: { box.addCall($0, $1, $2, $3) },
+        onCall: { box.addCall($0) },
         onHealthChange: { box.addHealth($0) }
     )
 }
@@ -265,57 +247,33 @@ private func makeWatcher(
     #expect(NotificationsWatcher.parseRecordPlist(Data(), fallbackBundleID: "com.apple.Safari") == nil)
 }
 
-@Test func resolvesAppNamesFromOverridesBundleAndHint() {
-    #expect(NotificationsWatcher.friendlyAppName(
-        bundleID: "com.apple.Safari",
-        hint: "不用提示",
-        overrides: ["com.apple.Safari": "我的浏览器"]
-    ) == "我的浏览器")
-
-    #expect(NotificationsWatcher.friendlyAppName(bundleID: "com.apple.finder", hint: "不用提示") == "Finder")
-
-    #expect(NotificationsWatcher.friendlyAppName(bundleID: "com.example.FoodApp", hint: nil) == "FoodApp")
-    #expect(NotificationsWatcher.friendlyAppName(bundleID: "com.example.my_app", hint: "示例") == "示例")
-    #expect(NotificationsWatcher.friendlyAppName(
-        bundleID: "com.tencent.xin",
-        hint: "微信提示",
-        overrides: ["COM.TENCENT.XIN": "微信"]
-    ) == "微信")
-}
-
-@Test func watcherSkipsHistoryAndReadsNewIPhoneNotification() async throws {
+@Test func watcherSkipsHistoryAndReadsNewCall() async throws {
     let fixture = try UsernotedFixture(createDatabase: true, includeDeliveredDate: true)
     defer {
         fixture.close()
         try? FileManager.default.removeItem(at: fixture.directory)
     }
-    try fixture.setNcprefs(universalBundles: ["com.tencent.xin"])
-    try fixture.insert(recID: 1, bundle: "com.tencent.xin", record: [
-        "req": ["titl": "旧消息", "body": "忽略我", "iden": "hist-1"],
+    try fixture.insert(recID: 1, bundle: "com.apple.mobilephone", record: [
+        "req": ["titl": "旧来电", "body": "来电", "iden": "hist-1", "remote": true],
     ])
 
     let box = CaptureBox()
-    let watcher = makeWatcher(fixture: fixture, box: box, appNameOverrides: ["com.tencent.xin": "微信"])
+    let watcher = makeWatcher(fixture: fixture, box: box)
     defer { watcher.stop() }
     watcher.start()
     #expect(await waitUntil { box.healthSnapshot().contains(.active) })
 
-    try fixture.insert(recID: 2, bundle: "com.tencent.xin", record: [
-        "req": ["titl": "新消息", "subt": "副标题", "body": "正文", "iden": "new-1"],
+    try fixture.insert(recID: 2, bundle: "com.apple.mobilephone", record: [
+        "req": ["titl": "张三", "body": "来电", "iden": "new-1", "remote": true],
     ])
-    #expect(await waitUntil { box.notesSnapshot().contains { $0.notif_id == "new-1" } })
-
-    let notes = box.notesSnapshot()
-    #expect(notes.count == 1)
-    #expect(notes.first?.bundle_id == "com.tencent.xin")
-    #expect(notes.first?.app_name == "微信")
-    #expect(notes.first?.title == "新消息")
-    #expect(notes.first?.subtitle == "副标题")
-    #expect(notes.first?.body == "正文")
-    #expect(!notes.contains { $0.notif_id == "hist-1" })
+    #expect(await waitUntil { box.callsSnapshot().contains { $0.call_id == "new-1" } })
+    let calls = box.callsSnapshot()
+    #expect(calls.count == 1)
+    #expect(calls.first?.caller_name == "张三")
+    #expect(!calls.contains { $0.call_id == "hist-1" })
 }
 
-@Test func blocksMobileSMSAndDropsLocalNotifications() async throws {
+@Test func appNotificationsAreNotForwarded() async throws {
     let fixture = try UsernotedFixture(createDatabase: true, includeDeliveredDate: true)
     defer {
         fixture.close()
@@ -323,7 +281,7 @@ private func makeWatcher(
     }
     try fixture.setNcprefs(universalBundles: ["com.tencent.xin", "com.apple.MobileSMS"])
     let box = CaptureBox()
-    let watcher = makeWatcher(fixture: fixture, box: box, appNameOverrides: ["com.tencent.xin": "微信"])
+    let watcher = makeWatcher(fixture: fixture, box: box)
     defer { watcher.stop() }
     watcher.start()
     #expect(await waitUntil { box.healthSnapshot().contains(.active) })
@@ -335,53 +293,15 @@ private func makeWatcher(
         "req": ["titl": "本地", "body": "网页", "iden": "safari-1"],
     ])
     try fixture.insert(recID: 3, bundle: "com.tencent.xin", record: [
-        "req": ["titl": "微信消息", "body": "在吗", "iden": "wx-1"],
+        "req": ["titl": "微信消息", "body": "在吗", "iden": "wx-1", "srce": "iPhone"],
     ])
-    try fixture.insert(recID: 4, bundle: "com.example.FoodApp", record: [
-        "app": "com.example.FoodApp",
-        "title": "外卖",
-        "body": "已送达",
-        "remote": true,
-        "iden": "food-1",
+    try fixture.insert(recID: 4, bundle: "com.apple.mobilephone", record: [
+        "req": ["titl": "李四", "body": "来电", "iden": "call-only", "remote": true],
     ])
 
-    #expect(await waitUntil {
-        let notes = box.notesSnapshot()
-        return notes.contains { $0.notif_id == "wx-1" } && notes.contains { $0.notif_id == "food-1" }
-    })
+    #expect(await waitUntil { box.callsSnapshot().contains { $0.call_id == "call-only" } })
     try await Task.sleep(for: .milliseconds(250))
-    let notes = box.notesSnapshot()
-    #expect(notes.count == 2)
-    #expect(notes.contains { $0.bundle_id == "com.tencent.xin" && $0.app_name == "微信" && $0.title == "微信消息" })
-    #expect(notes.contains { $0.bundle_id == "com.example.FoodApp" && $0.app_name == "FoodApp" && $0.title == "外卖" })
-    #expect(!notes.contains { $0.bundle_id == "com.apple.MobileSMS" })
-    #expect(!notes.contains { $0.bundle_id == "com.apple.Safari" })
-}
-
-@Test func disablingIPhoneFilterForwardsLocalNotificationsButStillBlocksSMS() async throws {
-    let fixture = try UsernotedFixture(createDatabase: true, includeDeliveredDate: false)
-    defer {
-        fixture.close()
-        try? FileManager.default.removeItem(at: fixture.directory)
-    }
-    let box = CaptureBox()
-    let watcher = makeWatcher(fixture: fixture, box: box, onlyIPhoneNotifications: false)
-    defer { watcher.stop() }
-    watcher.start()
-    #expect(await waitUntil { box.healthSnapshot().contains(.active) })
-
-    try fixture.insert(recID: 1, bundle: "com.apple.MobileSMS", record: [
-        "req": ["titl": "短信", "body": "你好", "iden": "sms-2"],
-    ])
-    try fixture.insert(recID: 2, bundle: "com.apple.Safari", record: [
-        "req": ["titl": "页面", "body": "本地通知", "iden": "safari-2"],
-    ])
-    #expect(await waitUntil { box.notesSnapshot().contains { $0.notif_id == "safari-2" } })
-    try await Task.sleep(for: .milliseconds(250))
-    let notes = box.notesSnapshot()
-    #expect(notes.count == 1)
-    #expect(notes.first?.bundle_id == "com.apple.Safari")
-    #expect(notes.first?.app_name == NotificationsWatcher.friendlyAppName(bundleID: "com.apple.Safari", hint: nil))
+    #expect(box.callsSnapshot().count == 1)
 }
 
 @Test func phoneNotificationIsRoutedToCallCallback() async throws {
@@ -403,10 +323,10 @@ private func makeWatcher(
     try await Task.sleep(for: .milliseconds(200))
     let calls = box.callsSnapshot()
     #expect(calls.count == 1)
-    #expect(calls.first?.0 == "com.apple.mobilephone")
-    #expect(calls.first?.1 == "张三")
-    #expect(calls.first?.3 == "来电")
-    #expect(box.notesSnapshot().isEmpty)
+    #expect(calls.first?.call_id == "call-1")
+    #expect(calls.first?.state == "ringing")
+    #expect(calls.first?.caller_name == "张三")
+    #expect(calls.first?.service == "cellular")
 }
 
 @Test func corruptRecordIsSkippedAndLaterNotificationArrives() async throws {
@@ -416,21 +336,18 @@ private func makeWatcher(
         try? FileManager.default.removeItem(at: fixture.directory)
     }
     let box = CaptureBox()
-    let watcher = makeWatcher(fixture: fixture, box: box, onlyIPhoneNotifications: false)
+    let watcher = makeWatcher(fixture: fixture, box: box)
     defer { watcher.stop() }
     watcher.start()
     #expect(await waitUntil { box.healthSnapshot().contains(.active) })
 
-    try fixture.insertRaw(recID: 1, bundle: "com.example.FoodApp", payload: Data([0x00, 0x01, 0x02, 0x03]))
-    try fixture.insert(recID: 2, bundle: "com.example.FoodApp", record: [
-        "app": "com.example.FoodApp",
-        "title": "还能读到",
-        "body": "下一条",
-        "iden": "after-corrupt",
+    try fixture.insertRaw(recID: 1, bundle: "com.apple.mobilephone", payload: Data([0x00, 0x01, 0x02, 0x03]))
+    try fixture.insert(recID: 2, bundle: "com.apple.mobilephone", record: [
+        "req": ["titl": "还能读到", "body": "来电", "iden": "after-corrupt", "remote": true],
     ])
-    #expect(await waitUntil { box.notesSnapshot().contains { $0.notif_id == "after-corrupt" } })
-    #expect(box.notesSnapshot().count == 1)
-    #expect(box.notesSnapshot().first?.title == "还能读到")
+    #expect(await waitUntil { box.callsSnapshot().contains { $0.call_id == "after-corrupt" } })
+    #expect(box.callsSnapshot().count == 1)
+    #expect(box.callsSnapshot().first?.caller_name == "还能读到")
 }
 
 @Test func missingDatabaseStaysOnStandbyUntilItAppears() async throws {
@@ -441,7 +358,7 @@ private func makeWatcher(
     }
     try fixture.setNcprefs(universalBundles: ["com.tencent.xin"])
     let box = CaptureBox()
-    let watcher = makeWatcher(fixture: fixture, box: box, appNameOverrides: ["com.tencent.xin": "微信"])
+    let watcher = makeWatcher(fixture: fixture, box: box)
     defer { watcher.stop() }
     watcher.start()
 
@@ -451,166 +368,88 @@ private func makeWatcher(
             return false
         }
     })
-    #expect(box.notesSnapshot().isEmpty)
+    #expect(box.callsSnapshot().isEmpty)
 
     try fixture.materializeDatabase()
     #expect(await waitUntil { box.healthSnapshot().last == .active })
 
-    try fixture.insert(recID: 1, bundle: "com.tencent.xin", record: [
-        "req": ["titl": "恢复后", "body": "新通知", "iden": "healed-1"],
+    try fixture.insert(recID: 1, bundle: "com.apple.mobilephone", record: [
+        "req": ["titl": "恢复后", "body": "来电", "iden": "healed-1", "remote": true],
     ])
-    #expect(await waitUntil { box.notesSnapshot().contains { $0.notif_id == "healed-1" } })
-    let notes = box.notesSnapshot()
-    #expect(notes.count == 1)
-    #expect(notes.first?.app_name == "微信")
-    #expect(notes.first?.title == "恢复后")
+    #expect(await waitUntil { box.callsSnapshot().contains { $0.call_id == "healed-1" } })
+    let calls = box.callsSnapshot()
+    #expect(calls.count == 1)
+    #expect(calls.first?.caller_name == "恢复后")
 }
 
-@Test func callParserTracksRingEnrichAnswerHangupAndDebounces() {
-    let parser = CallEventParser()
-    let id = "11111111-2222-4333-8444-555555555555"
-    let ringing = #"{"category":"Call","eventMessage":"Incoming call ringing callUUID=\#(id) handle=<private> displayName=<private>"}"#
-    let answered = #"{"category":"Call","eventMessage":"Call \#(id) state changed from ringing to active"}"#
-    let ended = #"{"category":"Call","eventMessage":"Call \#(id) disconnected"}"#
-
-    let ring = parser.processLogLine(ringing)
-    #expect(ring?.call_id == id)
-    #expect(ring?.state == "ringing")
-    #expect(ring?.caller_name == nil)
-    #expect(ring?.caller_handle == nil)
-    #expect(ring?.service == "cellular")
-    #expect(parser.processLogLine(ringing) == nil)
-
-    let enriched = parser.enrichFromNotification(
+@Test func phoneNoticeClassifiesRingMissedAndIgnoresOtherApps() {
+    let ringing = CallNotice.event(
+        callID: "call-1",
         bundleID: "com.apple.mobilephone",
         title: "张三",
         subtitle: "13800138000",
-        body: "来电"
-    )
-    #expect(enriched?.call_id == id)
-    #expect(enriched?.state == "ringing")
-    #expect(enriched?.caller_name == "张三")
-    #expect(enriched?.caller_handle == "13800138000")
-    #expect(enriched?.service == "cellular")
-    #expect(parser.enrichFromNotification(
-        bundleID: "com.apple.mobilephone",
-        title: "张三",
-        subtitle: "13800138000",
-        body: "来电"
-    ) == nil)
-
-    let answer = parser.processLogLine(answered)
-    #expect(answer?.state == "answered")
-    #expect(answer?.caller_name == "张三")
-    #expect(answer?.caller_handle == "13800138000")
-    #expect(parser.processLogLine(answered) == nil)
-
-    let hangup = parser.processLogLine(ended)
-    #expect(hangup?.state == "ended")
-    #expect(hangup?.caller_name == "张三")
-    #expect(parser.processLogLine(ended) == nil)
-
-    let faceTimeID = "22222222-3333-4444-8555-666666666666"
-    let faceTime = parser.processLogLine(
-        #"{"category":"Call","eventMessage":"Incoming FaceTime call ringing callUUID=\#(faceTimeID) handle=<private>"}"#
-    )
-    #expect(faceTime?.state == "ringing")
-    #expect(faceTime?.service == "facetime")
-    #expect(faceTime?.caller_name == nil)
-    let named = parser.enrichFromNotification(
-        bundleID: "com.apple.FaceTime",
-        title: "王五",
-        subtitle: nil,
-        body: "FaceTime 音频"
-    )
-    #expect(named?.caller_name == "王五")
-    #expect(named?.caller_handle == nil)
-    #expect(named?.service == "facetime")
-    let faceTimeEnd = parser.processLogLine(#"{"eventMessage":"Call \#(faceTimeID) disconnected"}"#)
-    #expect(faceTimeEnd?.state == "ended")
-    #expect(faceTimeEnd?.service == "facetime")
-    #expect(faceTimeEnd?.caller_name == "王五")
-}
-
-@Test func notificationBeforeRingFillsCallerAndDeclineBecomesMissed() {
-    let clock = MutableClock(Date(timeIntervalSince1970: 1_700_000_000))
-    let early = CallEventParser(now: { clock.date })
-    let id = "33333333-4444-4555-8666-777777777777"
-    let synthesized = early.enrichFromNotification(bundleID: "com.apple.Phone", title: "李四", subtitle: nil, body: nil)
-    #expect(synthesized?.state == "ringing")
-    #expect(synthesized?.caller_name == "李四")
-    #expect(synthesized?.service == "cellular")
-    let ring = early.processLogLine(
-        #"{"eventMessage":"Incoming call ringing callUUID=\#(id) displayName=<private> handle=<private>"}"#
-    )
-    #expect(ring == nil)
-    let ended = early.processLogLine(#"{"eventMessage":"Call \#(id) disconnected"}"#)
-    #expect(ended?.state == "ended")
-    #expect(ended?.call_id == synthesized?.call_id)
-    #expect(ended?.caller_name == "李四")
-    #expect(ended?.service == "cellular")
-
-    let declined = CallEventParser()
-    #expect(declined.processLogLine("Incoming call ringing callUUID=\(id)")?.state == "ringing")
-    let missed = declined.processLogLine("Call \(id) declined")
-    #expect(missed?.state == "missed")
-    #expect(missed?.call_id == id)
-    #expect(declined.processLogLine("Call \(id) declined") == nil)
-}
-
-@Test func notificationWithoutLiveLogStillRingsAndLaterLogDoesNotRepeat() {
-    let clock = MutableClock(Date(timeIntervalSince1970: 1_700_000_000))
-    let parser = CallEventParser(now: { clock.date })
-    let firstID = "44444444-5555-4666-8777-888888888888"
-    let laterID = "55555555-6666-4777-8888-999999999999"
-
-    let ringing = parser.enrichFromNotification(
-        bundleID: "com.apple.mobilephone",
-        title: "赵六",
-        subtitle: "13900139000",
         body: "来电"
     )
     #expect(ringing?.state == "ringing")
-    #expect(ringing?.caller_name == "赵六")
-    #expect(ringing?.caller_handle == "13900139000")
-    #expect(ringing?.call_id.hasPrefix("live-") == true)
-    #expect(parser.enrichFromNotification(
-        bundleID: "com.apple.mobilephone",
+    #expect(ringing?.caller_name == "张三")
+    #expect(ringing?.caller_handle == "13800138000")
+    #expect(ringing?.service == "cellular")
+    #expect(CallNotice.event(callID: "x", bundleID: "com.tencent.xin", title: "微信", subtitle: nil, body: "你好") == nil)
+
+    let missed = CallNotice.event(
+        callID: "call-2",
+        bundleID: "com.apple.Phone",
+        title: "未接来电",
+        subtitle: "王五",
+        body: nil
+    )
+    #expect(missed?.state == "missed")
+    #expect(missed?.caller_name == "王五")
+    #expect(missed?.service == "cellular")
+
+    let face = CallNotice.event(
+        callID: "ft-1",
+        bundleID: "com.apple.FaceTime",
         title: "赵六",
-        subtitle: "13900139000",
-        body: "来电"
-    ) == nil)
-
-    let missed = CallEventParser()
-    #expect(missed.enrichFromNotification(bundleID: "com.apple.Phone", title: "未接来电", subtitle: "王五", body: nil) == nil)
-    #expect(missed.enrichFromNotification(bundleID: "com.apple.FaceTime", title: "王五", subtitle: nil, body: "Missed call") == nil)
-    let afterMissed = missed.processLogLine(
-        #"{"eventMessage":"Incoming call ringing callUUID=\#(laterID) displayName=<private> handle=<private>"}"#
+        subtitle: nil,
+        body: "FaceTime 音频"
     )
-    #expect(afterMissed?.state == "ringing")
-    #expect(afterMissed?.caller_name == nil)
-    #expect(afterMissed?.caller_handle == nil)
+    #expect(face?.state == "ringing")
+    #expect(face?.caller_name == "赵六")
+    #expect(face?.service == "facetime")
+}
 
-    clock.advance(3)
-    #expect(parser.processLogLine(
-        #"{"eventMessage":"Incoming call ringing callUUID=\#(firstID) handle=<private>"}"#
-    ) == nil)
-    let answered = parser.processLogLine(
-        #"{"eventMessage":"Call \#(firstID) state changed from ringing to active"}"#
-    )
-    #expect(answered?.state == "answered")
-    #expect(answered?.call_id == ringing?.call_id)
-    #expect(answered?.caller_name == "赵六")
-    #expect(answered?.caller_handle == "13900139000")
+@Test func repeatedCallRecordIsSentOnceAndMissedClosesTheSameCall() async throws {
+    let fixture = try UsernotedFixture(createDatabase: true, includeDeliveredDate: true)
+    defer {
+        fixture.close()
+        try? FileManager.default.removeItem(at: fixture.directory)
+    }
+    let box = CaptureBox()
+    let watcher = makeWatcher(fixture: fixture, box: box)
+    defer { watcher.stop() }
+    watcher.start()
+    #expect(await waitUntil { box.healthSnapshot().contains(.active) })
 
-    clock.advance(6)
-    let another = parser.processLogLine(
-        #"{"eventMessage":"Incoming call ringing callUUID=\#(laterID) displayName=孙七"}"#
-    )
-    #expect(another?.state == "ringing")
-    #expect(another?.call_id == laterID)
-    #expect(another?.caller_name == "孙七")
-    #expect(another?.call_id != ringing?.call_id)
+    let ringing: [String: Any] = [
+        "req": ["titl": "张三", "subt": "13800138000", "body": "来电", "iden": "call-1", "remote": true],
+    ]
+    try fixture.insert(recID: 1, bundle: "com.apple.mobilephone", record: ringing)
+    #expect(await waitUntil { box.callsSnapshot().count == 1 })
+
+    try fixture.insert(recID: 2, bundle: "com.apple.mobilephone", record: ringing)
+    try fixture.insert(recID: 3, bundle: "com.apple.mobilephone", record: [
+        "req": ["titl": "未接来电", "subt": "张三", "iden": "call-miss", "remote": true],
+    ])
+    #expect(await waitUntil { box.callsSnapshot().contains { $0.state == "missed" } })
+    try await Task.sleep(for: .milliseconds(200))
+    let calls = box.callsSnapshot()
+    #expect(calls.count == 2)
+    #expect(calls[0].state == "ringing")
+    #expect(calls[0].call_id == "call-1")
+    #expect(calls[1].state == "missed")
+    #expect(calls[1].call_id == "call-1")
+    #expect(calls[1].caller_name == "张三")
 }
 
 @Test func protectedPathMapsPermissionErrorsSeparatelyFromMissingFiles() throws {
@@ -640,82 +479,3 @@ private func makeWatcher(
     #expect(MessagesWatcher.readonlyURI(for: "/tmp/a b?c#d%.db") == "file:/tmp/a%20b%3Fc%23d%25.db?mode=ro")
 }
 
-@Test func invalidCallLogAndBadgeNoiseDoNotEmitEvents() {
-    let parser = CallEventParser()
-    #expect(parser.processLogLine("{not json") == nil)
-    #expect(parser.processLogLine("{") == nil)
-    #expect(parser.processLogLine("") == nil)
-    #expect(parser.processLogLine(#"{"category":"Badging","eventMessage":"Setting badge counts missedFaceTimeCalls: 1 missedTelephonyCalls: 2 found missed calls <private>"}"#) == nil)
-    #expect(parser.processLogLine(#"{"category":"DaemonController","eventMessage":"Request to block until connected"}"#) == nil)
-    #expect(parser.processLogLine(#"{"eventMessage":" => Not blocking, already connected"}"#) == nil)
-    #expect(parser.enrichFromNotification(bundleID: "com.tencent.xin", title: "微信", subtitle: nil, body: "你好") == nil)
-}
-
-@Test func missingLogExecutableReportsStandbyWithoutCrashing() async {
-    let box = CaptureBox()
-    let missing = "/tmp/continuity-bridge-missing-log-\(UUID().uuidString)"
-    let watcher = CallWatcher(
-        onEvent: { _ in },
-        onHealthChange: { box.addHealth($0) },
-        logExecutable: missing,
-        logArguments: ["stream"]
-    )
-    defer { watcher.stop() }
-    watcher.start()
-    #expect(await waitUntil {
-        box.healthSnapshot().contains { state in
-            if case .standby(let reason) = state { return !reason.isEmpty }
-            return false
-        }
-    })
-}
-
-@Test func stopTerminatesLogChildProcess() async throws {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("macbridge-log-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let script = directory.appendingPathComponent("fake-log.sh")
-    // exec 替换掉 shell，终止信号会直接落到 sleep，不会留下孤儿进程。
-    let token = "macbridge-sleep-\(UUID().uuidString)"
-    try "#!/bin/sh\nexec -a \(token) sleep 120\n".write(to: script, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
-    defer { try? FileManager.default.removeItem(at: directory) }
-
-    let box = CaptureBox()
-    let watcher = CallWatcher(
-        onEvent: { _ in },
-        onHealthChange: { box.addHealth($0) },
-        logExecutable: script.path,
-        logArguments: []
-    )
-    watcher.start()
-    #expect(await waitUntil { box.healthSnapshot().contains(.active) })
-    watcher.stop()
-
-    let listing = processListing()
-    #expect(!listing.contains(token))
-}
-
-private final class MutableClock: @unchecked Sendable {
-    private var current: Date
-    init(_ date: Date) { current = date }
-    var date: Date { current }
-    func advance(_ seconds: TimeInterval) { current = current.addingTimeInterval(seconds) }
-}
-
-private func processListing() -> String {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-    proc.arguments = ["-ax", "-o", "pid=,stat=,command="]
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = FileHandle.nullDevice
-    do {
-        try proc.run()
-    } catch {
-        return ""
-    }
-    // 必须先读完管道再 wait，否则 ps 输出超过管道容量时两边会互相卡住。
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    proc.waitUntilExit()
-    return String(data: data, encoding: .utf8) ?? ""
-}

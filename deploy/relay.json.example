@@ -4,7 +4,7 @@
   "pairs": {
     "default": {
       "mac": "<PASTE_MAC_ED25519_PUBLIC_KEY_BASE64>",
-      "linux": "<PASTE_FEDORA_ED25519_PUBLIC_KEY_BASE64>"
+      "linux": ["<PASTE_FEDORA_ED25519_PUBLIC_KEY_BASE64>"]
     }
   }
 }

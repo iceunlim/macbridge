@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -129,6 +130,11 @@ func secretServiceUnavailable(err error) bool {
 	if errors.Is(err, keyring.ErrUnsupportedPlatform) {
 		return true
 	}
+	// 没有会话总线时 godbus 会尝试 dbus-launch；可执行文件不存在等于服务起不来。
+	var execErr *exec.Error
+	if errors.As(err, &execErr) && errors.Is(execErr.Err, exec.ErrNotFound) {
+		return true
+	}
 	var dbusErr dbus.Error
 	if errors.As(err, &dbusErr) {
 		switch dbusErr.Name {
@@ -149,6 +155,8 @@ func secretServiceUnavailable(err error) bool {
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "couldn't determine address of session bus"):
+		return true
+	case strings.Contains(msg, "dbus-launch") && strings.Contains(msg, "executable file not found"):
 		return true
 	case strings.Contains(msg, "org.freedesktop.secrets"):
 		return true

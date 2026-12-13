@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -75,8 +76,8 @@ func TestRelayEndToEndEncryptedForwardingAndAuthRejection(t *testing.T) {
 	srv, err := NewServer(Config{
 		Pairs: map[string]PairAllowlist{
 			"home": {
-				MacPubB64:   macID.PublicBase64(),
-				LinuxPubB64: linuxID.PublicBase64(),
+				MacPubB64: macID.PublicBase64(),
+				Linux:     []string{linuxID.PublicBase64()},
 			},
 		},
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -153,8 +154,14 @@ func TestRelayEndToEndEncryptedForwardingAndAuthRejection(t *testing.T) {
 	}
 
 	var recvHello protocol.Envelope
-	if err := wsjson.Read(ctx, linuxConn, &recvHello); err != nil {
-		t.Fatalf("linux read hello: %v", err)
+	for {
+		if err := wsjson.Read(ctx, linuxConn, &recvHello); err != nil {
+			t.Fatalf("linux read hello: %v", err)
+		}
+		if recvHello.Op == protocol.OpPeerStatus {
+			continue
+		}
+		break
 	}
 	macEKPub, _ := base64.StdEncoding.DecodeString(recvHello.Ephemeral)
 	if err := protocol.VerifyHandshake(macID.Public, recvHello.SessionID, recvHello.Role, macEKPub, recvHello.Signature); err != nil {
@@ -176,6 +183,9 @@ func TestRelayEndToEndEncryptedForwardingAndAuthRejection(t *testing.T) {
 	var recvAck protocol.Envelope
 	if err := wsjson.Read(ctx, macConn, &recvAck); err != nil {
 		t.Fatalf("mac read ack: %v", err)
+	}
+	if recvAck.DeviceID != linuxID.DeviceID() {
+		t.Fatalf("linux ack must carry the sender device id, got %q", recvAck.DeviceID)
 	}
 	linuxEKPub, _ := base64.StdEncoding.DecodeString(recvAck.Ephemeral)
 	if err := protocol.VerifyHandshake(linuxID.Public, recvAck.SessionID, recvAck.Role, linuxEKPub, recvAck.Signature); err != nil {
@@ -216,5 +226,131 @@ func TestRelayEndToEndEncryptedForwardingAndAuthRejection(t *testing.T) {
 	}
 	if decoded.Clipboard.Text != "secret-clipboard" {
 		t.Fatalf("unexpected clipboard text: %q", decoded.Clipboard.Text)
+	}
+}
+
+func TestRelayKeepsEveryLinuxAndRoutesByDevice(t *testing.T) {
+	macID, err := protocol.GenerateIdentityKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	linuxA, err := protocol.GenerateIdentityKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	linuxB, err := protocol.GenerateIdentityKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(Config{
+		Pairs: map[string]PairAllowlist{
+			"home": {MacPubB64: macID.PublicBase64(), Linux: []string{linuxA.PublicBase64(), linuxB.PublicBase64()}},
+		},
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	macConn, _ := dialAndAuth(t, wsURL, "home", macID)
+	defer macConn.CloseNow()
+	linuxAConn, linuxAOK := dialAndAuth(t, wsURL, "home", linuxA)
+	defer linuxAConn.CloseNow()
+	if linuxAOK.PeerOnline == nil || !*linuxAOK.PeerOnline {
+		t.Fatalf("linux A should see the Mac online, got %+v", linuxAOK)
+	}
+
+	linuxBConn, linuxBOK := dialAndAuth(t, wsURL, "home", linuxB)
+	defer linuxBConn.CloseNow()
+	if linuxBOK.PeerOnline == nil || !*linuxBOK.PeerOnline {
+		t.Fatal("second linux was rejected or did not see the Mac")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	seen := map[string]bool{}
+	for range 2 {
+		var env protocol.Envelope
+		if err := wsjson.Read(ctx, macConn, &env); err != nil {
+			t.Fatal(err)
+		}
+		if env.Op != protocol.OpPeerStatus || env.PeerOnline == nil || !*env.PeerOnline {
+			t.Fatalf("mac peer status: %+v", env)
+		}
+		seen[env.DeviceID] = true
+	}
+	if !seen[linuxA.DeviceID()] || !seen[linuxB.DeviceID()] {
+		t.Fatalf("mac did not observe both linux devices: %+v", seen)
+	}
+
+	frame := protocol.Envelope{Version: protocol.ProtocolVersion, Op: protocol.OpRelayData, To: linuxB.DeviceID(), Ciphertext: "b"}
+	if err := wsjson.Write(ctx, macConn, frame); err != nil {
+		t.Fatal(err)
+	}
+	var got protocol.Envelope
+	for {
+		if err := wsjson.Read(ctx, linuxBConn, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Op == protocol.OpPeerStatus {
+			continue
+		}
+		break
+	}
+	if got.Ciphertext != "b" {
+		t.Fatalf("linux B got %+v", got)
+	}
+
+	forged := protocol.Envelope{
+		Version:    protocol.ProtocolVersion,
+		Op:         protocol.OpRelayData,
+		DeviceID:   "forged",
+		Ciphertext: "from-a",
+	}
+	if err := wsjson.Write(ctx, linuxAConn, forged); err != nil {
+		t.Fatal(err)
+	}
+	var fromLinux protocol.Envelope
+	for {
+		if err := wsjson.Read(ctx, macConn, &fromLinux); err != nil {
+			t.Fatal(err)
+		}
+		if fromLinux.Op == protocol.OpPeerStatus {
+			continue
+		}
+		break
+	}
+	if fromLinux.Ciphertext != "from-a" || fromLinux.DeviceID != linuxA.DeviceID() {
+		t.Fatalf("mac should see linux A's real device id, got %+v", fromLinux)
+	}
+
+	readCtx, readCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer readCancel()
+	for {
+		var unexpected protocol.Envelope
+		if err := wsjson.Read(readCtx, linuxAConn, &unexpected); err != nil {
+			break
+		}
+		if unexpected.Op == protocol.OpRelayData {
+			t.Fatalf("linux A should not receive B's frame, got %+v", unexpected)
+		}
+	}
+}
+
+func TestRelayLinuxAllowlistIsAPublicKeyArray(t *testing.T) {
+	var rejected Config
+	if err := json.Unmarshal([]byte(`{"pairs":{"home":{"mac":"abc","linux":"one-key"}}}`), &rejected); err == nil {
+		t.Fatal("linux must be an array of public keys")
+	}
+
+	var cfg Config
+	if err := json.Unmarshal([]byte(`{"pairs":{"home":{"mac":"abc","linux":["one","two"]}}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	got := cfg.Pairs["home"].Linux
+	if len(got) != 2 || got[0] != "one" || got[1] != "two" {
+		t.Fatalf("linux keys = %#v", got)
 	}
 }

@@ -24,11 +24,12 @@ const (
 	OpRelayData     = "relay_data"
 	OpError         = "error"
 
-	MsgTypeClipboard       = "clipboard_sync"
-	MsgTypeSMS             = "sms_received"
-	MsgTypeCall            = "call_event"
-	MsgTypeAppNotification = "app_notification"
-	MsgTypeIconPayload     = "icon_payload"
+	MsgTypeClipboard      = "clipboard_sync"
+	MsgTypeSMS            = "sms_received"
+	MsgTypeCall           = "call_event"
+	MsgTypeDoNotDisturb   = "dnd_state"
+	MsgTypeSettingsSync   = "settings_sync"
+	MsgTypeSettingsUpdate = "settings_update"
 
 	MaxClipboardBytes = 10 * 1024 * 1024 // 10 MiB
 	MaxEnvelopeBytes  = 16 * 1024 * 1024 // 含 Base64 膨胀与 JSON 信封
@@ -41,6 +42,7 @@ type Envelope struct {
 	Nonce      string `json:"nonce,omitempty"`
 	PairID     string `json:"pair_id,omitempty"`
 	DeviceID   string `json:"device_id,omitempty"`
+	To         string `json:"to,omitempty"`
 	Role       string `json:"role,omitempty"`
 	Timestamp  int64  `json:"ts,omitempty"`
 	Signature  string `json:"sig,omitempty"`
@@ -56,13 +58,29 @@ type Envelope struct {
 
 // Payload 是端到端加密后内部明文的统一容器。
 type Payload struct {
-	Type            string           `json:"type"`
-	Timestamp       int64            `json:"ts"`
-	Clipboard       *ClipboardSync   `json:"clipboard,omitempty"`
-	SMS             *SMSReceived     `json:"sms,omitempty"`
-	Call            *CallEvent       `json:"call,omitempty"`
-	AppNotification *AppNotification `json:"app_notification,omitempty"`
-	Icon            *IconPayload     `json:"icon,omitempty"`
+	Type      string             `json:"type"`
+	Timestamp int64              `json:"ts"`
+	Clipboard *ClipboardSync     `json:"clipboard,omitempty"`
+	SMS       *SMSReceived       `json:"sms,omitempty"`
+	Call      *CallEvent         `json:"call,omitempty"`
+	DND       *DoNotDisturbState `json:"dnd,omitempty"`
+	Settings  *SharedSettings    `json:"settings,omitempty"`
+}
+
+// DoNotDisturbState 是 Mac 静音状态。true 表示勿扰或睡眠专注打开。
+type DoNotDisturbState struct {
+	Enabled bool `json:"enabled"`
+}
+
+// SharedSettings 是两端一起改的设置。Mac 的 config.json 是唯一落盘来源。
+type SharedSettings struct {
+	EnableClipboard    bool     `json:"enable_clipboard"`
+	EnableSMS          bool     `json:"enable_sms"`
+	EnableCalls        bool     `json:"enable_calls"`
+	MaxClipBytes       int      `json:"max_clip_bytes"`
+	OTPKeywords        []string `json:"otp_keywords,omitempty"`
+	OTPPatterns        []string `json:"otp_patterns"`
+	OTPExcludedNumbers []string `json:"otp_excluded_numbers"`
 }
 
 // ClipboardSync 表示一次剪贴板同步内容（文本或图片）。
@@ -75,7 +93,7 @@ type ClipboardSync struct {
 	SourceApp      string `json:"source_app,omitempty"`
 }
 
-// SMSReceived 表示 Mac 采集到的新入站短信（Phase 2 使用）。
+// SMSReceived 表示 Mac 采集到的新入站短信。
 type SMSReceived struct {
 	MessageID    string `json:"msg_id"`
 	SenderName   string `json:"sender_name,omitempty"`
@@ -84,31 +102,14 @@ type SMSReceived struct {
 	OTPCode      string `json:"otp_code,omitempty"`
 }
 
-// CallEvent 表示 Mac 采集到的实时来电状态变更（Phase 2 使用）。
+// CallEvent 表示从 iPhone 电话或 FaceTime 通知得到的来电。
+// 只区分正在响和未接。接听和结束没有可发给普通程序的状态。
 type CallEvent struct {
 	CallID       string `json:"call_id"`
-	State        string `json:"state"` // ringing | answered | ended | missed
+	State        string `json:"state"` // ringing | missed
 	CallerName   string `json:"caller_name,omitempty"`
 	CallerHandle string `json:"caller_handle,omitempty"`
 	Service      string `json:"service,omitempty"` // cellular | facetime
-}
-
-// AppNotification 表示 Mac 采集到的 iPhone/远程 App 通知（Phase 3 使用）。
-type AppNotification struct {
-	NotifID  string `json:"notif_id"`
-	BundleID string `json:"bundle_id"`
-	AppName  string `json:"app_name"`
-	Title    string `json:"title,omitempty"`
-	Subtitle string `json:"subtitle,omitempty"`
-	Body     string `json:"body,omitempty"`
-	IconHash string `json:"icon_hash,omitempty"`
-}
-
-// IconPayload 按需同步应用图标二进制内容。
-type IconPayload struct {
-	IconHash string `json:"icon_hash"`
-	MIME     string `json:"mime"`
-	DataB64  string `json:"data_b64"`
 }
 
 // ValidateDirection 校验方向与发送角色的合法性。
@@ -140,13 +141,13 @@ func ValidatePayload(p *Payload) error {
 		if p.Call == nil || p.Call.CallID == "" {
 			return errors.New("call payload invalid")
 		}
-	case MsgTypeAppNotification:
-		if p.AppNotification == nil || p.AppNotification.NotifID == "" {
-			return errors.New("app notification payload invalid")
+	case MsgTypeDoNotDisturb:
+		if p.DND == nil {
+			return errors.New("dnd payload missing body")
 		}
-	case MsgTypeIconPayload:
-		if p.Icon == nil || p.Icon.IconHash == "" {
-			return errors.New("icon payload invalid")
+	case MsgTypeSettingsSync, MsgTypeSettingsUpdate:
+		if p.Settings == nil {
+			return errors.New("settings payload missing body")
 		}
 	default:
 		return fmt.Errorf("unknown payload type %q", p.Type)

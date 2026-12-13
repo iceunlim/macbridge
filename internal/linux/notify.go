@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 
@@ -15,17 +16,27 @@ const (
 	dbusNotifDest = "org.freedesktop.Notifications"
 	dbusNotifPath = "/org/freedesktop/Notifications"
 	dbusNotifIfc  = "org.freedesktop.Notifications"
+
+	// 响铃比短信醒目，到点由本进程关掉。桌面不一定遵守通知上的超时。
+	callRingFor = 15 * time.Second
 )
 
 // Notifier 通过 FreeDesktop D-Bus 接口发送 GNOME 原生通知并处理按钮回调。
 type Notifier struct {
-	logger       *slog.Logger
-	onCopyOTP    func(otp string)
-	mu           sync.Mutex
-	conn         *dbus.Conn
-	otpActions   map[uint32]string // notification_id -> otp_code
-	activeCalls  map[string]uint32 // call_id -> notification_id
-	closedSignal chan struct{}
+	logger      *slog.Logger
+	onCopyOTP   func(otp string)
+	mu          sync.Mutex
+	conn        *dbus.Conn
+	otpActions  map[uint32]string
+	activeCalls map[string]uint32
+	callTimers  map[string]*time.Timer
+	// ringFor 是响铃通知自动关闭的时间。为零时用 15 秒，测试可以改短。
+	ringFor time.Duration
+	// schedule 非空时替代 time.AfterFunc，供测试在重新振铃后手动触发旧计时器。
+	schedule func(time.Duration, func()) *time.Timer
+	// sendNotification 与 closeNotification 非空时替代 D-Bus，供测试注入。默认仍走会话总线。
+	sendNotification  func(appName string, replacesID uint32, appIcon, summary, body string, actions []string, urgency byte, expireMS int32) (uint32, error)
+	closeNotification func(id uint32)
 }
 
 // NewNotifier 创建 D-Bus 通知器；若当前会话无桌面总线，优雅降级且不中断守护进程。
@@ -38,6 +49,7 @@ func NewNotifier(logger *slog.Logger, onCopyOTP func(otp string)) *Notifier {
 		onCopyOTP:   onCopyOTP,
 		otpActions:  make(map[uint32]string),
 		activeCalls: make(map[string]uint32),
+		callTimers:  make(map[string]*time.Timer),
 	}
 }
 
@@ -113,17 +125,23 @@ func (n *Notifier) handleSignal(sig *dbus.Signal) {
 		}
 		n.mu.Lock()
 		delete(n.otpActions, id)
-		for cid, nid := range n.activeCalls {
-			if nid == id {
-				delete(n.activeCalls, cid)
-			}
-		}
+		n.forgetCallLocked(id)
 		n.mu.Unlock()
 	}
 }
 
+func (n *Notifier) ringDuration() time.Duration {
+	if n.ringFor > 0 {
+		return n.ringFor
+	}
+	return callRingFor
+}
+
 // SendRaw 发送一条原生 GNOME 通知并返回通知 ID。
 func (n *Notifier) SendRaw(appName string, replacesID uint32, appIcon, summary, body string, actions []string, urgency byte, expireMS int32) (uint32, error) {
+	if n.sendNotification != nil {
+		return n.sendNotification(appName, replacesID, appIcon, summary, body, actions, urgency, expireMS)
+	}
 	n.mu.Lock()
 	conn := n.conn
 	n.mu.Unlock()
@@ -158,12 +176,19 @@ func (n *Notifier) SendRaw(appName string, replacesID uint32, appIcon, summary, 
 	return id, nil
 }
 
-// CloseNotification 关闭指定 ID 的 GNOME 通知。
+// CloseNotification 关闭指定 ID 的桌面通知。
 func (n *Notifier) CloseNotification(id uint32) {
+	if id == 0 {
+		return
+	}
+	if n.closeNotification != nil {
+		n.closeNotification(id)
+		return
+	}
 	n.mu.Lock()
 	conn := n.conn
 	n.mu.Unlock()
-	if conn == nil || id == 0 {
+	if conn == nil {
 		return
 	}
 	obj := conn.Object(dbusNotifDest, dbus.ObjectPath(dbusNotifPath))
@@ -209,45 +234,11 @@ func callCaller(ev *protocol.CallEvent) string {
 	return Tr("Unknown Caller", "未知来电")
 }
 
-func dismissAction() []string {
-	return []string{"dismiss", Tr("Dismiss", "忽略")}
-}
-
-func missedCallSummary() string {
-	return Tr("Missed Call", "未接来电")
-}
-
 func callServiceLabel(ev *protocol.CallEvent) string {
 	if ev != nil && ev.Service == "facetime" {
 		return Tr("FaceTime Call", "FaceTime 来电")
 	}
 	return Tr("Incoming Call", "iPhone 来电")
-}
-
-func appNoteText(an *protocol.AppNotification) (appName, summary, body string, ok bool) {
-	if an == nil {
-		return "", "", "", false
-	}
-	appName = an.AppName
-	if appName == "" {
-		appName = an.BundleID
-	}
-	if appName == "" {
-		appName = Tr("iPhone Notification", "iPhone 通知")
-	}
-	summary = an.Title
-	if summary == "" {
-		summary = appName
-	}
-	body = an.Body
-	if an.Subtitle != "" {
-		if body != "" {
-			body = an.Subtitle + "\n" + body
-		} else {
-			body = an.Subtitle
-		}
-	}
-	return appName, summary, body, true
 }
 
 // NotifySMS 将短信渲染为 GNOME 原生通知，包含可选的「复制验证码」交互按钮。
@@ -268,49 +259,82 @@ func (n *Notifier) NotifySMS(sms *protocol.SMSReceived) {
 	}
 }
 
-// NotifyCall 根据来电状态弹出或关闭 GNOME 通知（振铃用 critical 持久显示，挂断自动关闭）。
+// NotifyCall 弹出醒目的来电通知，15 秒后关掉。未接是另一条普通通知。
 func (n *Notifier) NotifyCall(ev *protocol.CallEvent) {
-	if ev == nil {
+	if ev == nil || ev.CallID == "" {
 		return
 	}
 	caller := callCaller(ev)
-	n.mu.Lock()
-	existingID := n.activeCalls[ev.CallID]
-	n.mu.Unlock()
-
 	switch ev.State {
+	case "missed":
+		n.stopRing(ev.CallID)
+		if _, err := n.SendRaw(Tr("Phone", "iPhone 电话"), 0, "call-missed-symbolic", Tr("Missed Call", "未接来电"), caller, nil, 1, -1); err != nil {
+			n.logger.Warn("send missed call notification failed", "err", err)
+		}
 	case "ringing":
-		svc := callServiceLabel(ev)
-		id, err := n.SendRaw(svc, existingID, "call-start-symbolic", svc, caller, dismissAction(), 2, 0)
+		n.stopRing(ev.CallID)
+		id, err := n.SendRaw(Tr("Phone", "iPhone 电话"), 0, "call-start-symbolic", callServiceLabel(ev), caller, nil, 2, int32(n.ringDuration()/time.Millisecond))
 		if err != nil {
 			n.logger.Warn("send ringing notification failed", "err", err)
 			return
 		}
-		n.mu.Lock()
-		n.activeCalls[ev.CallID] = id
-		n.mu.Unlock()
-	case "answered", "ended":
-		if existingID != 0 {
-			n.CloseNotification(existingID)
-		}
-	case "missed":
-		_, err := n.SendRaw(Tr("Phone", "iPhone 电话"), existingID, "call-missed-symbolic", missedCallSummary(), caller, nil, 1, -1)
-		if err != nil {
-			n.logger.Warn("send missed call notification failed", "err", err)
-		}
-		n.mu.Lock()
-		delete(n.activeCalls, ev.CallID)
-		n.mu.Unlock()
+		n.armRing(ev.CallID, id)
+	default:
+		return
 	}
 }
 
-// NotifyApp 将 iPhone 第三方 App 通知渲染为 GNOME 原生通知。
-func (n *Notifier) NotifyApp(an *protocol.AppNotification) {
-	appName, summary, body, ok := appNoteText(an)
-	if !ok {
+func (n *Notifier) armRing(callID string, id uint32) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.activeCalls[callID] = id
+	fire := func() { n.closeRingIfCurrent(callID, id) }
+	if n.schedule != nil {
+		n.callTimers[callID] = n.schedule(n.ringDuration(), fire)
 		return
 	}
-	if _, err := n.SendRaw(appName, 0, "phone-symbolic", summary, body, nil, 1, -1); err != nil {
-		n.logger.Warn("send app notification failed", "app", appName, "err", err)
+	n.callTimers[callID] = time.AfterFunc(n.ringDuration(), fire)
+}
+
+// closeRingIfCurrent 只关掉仍然对应该通知 ID 的响铃。旧计时器晚到时不能关掉新的一轮。
+func (n *Notifier) closeRingIfCurrent(callID string, id uint32) {
+	n.mu.Lock()
+	current, ok := n.activeCalls[callID]
+	if !ok || current != id {
+		n.mu.Unlock()
+		return
+	}
+	delete(n.activeCalls, callID)
+	delete(n.callTimers, callID)
+	n.mu.Unlock()
+	n.CloseNotification(id)
+}
+
+func (n *Notifier) stopRing(callID string) {
+	n.mu.Lock()
+	id := n.activeCalls[callID]
+	timer := n.callTimers[callID]
+	delete(n.activeCalls, callID)
+	delete(n.callTimers, callID)
+	n.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+	if id != 0 {
+		n.CloseNotification(id)
+	}
+}
+
+// forgetCallLocked 在通知被用户关掉时取消对应的 15 秒计时。调用方需持有 n.mu。
+func (n *Notifier) forgetCallLocked(id uint32) {
+	for callID, nid := range n.activeCalls {
+		if nid != id {
+			continue
+		}
+		if timer := n.callTimers[callID]; timer != nil {
+			timer.Stop()
+		}
+		delete(n.activeCalls, callID)
+		delete(n.callTimers, callID)
 	}
 }

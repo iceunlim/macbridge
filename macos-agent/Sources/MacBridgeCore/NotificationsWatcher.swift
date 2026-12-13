@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 import SQLite3
 
@@ -9,15 +8,12 @@ public struct ParsedNotification: Sendable, Equatable {
     public var title: String?
     public var subtitle: String?
     public var body: String?
-    public var appName: String?
     public var isRemoteOrIPhone: Bool
 }
 
-/// 只读增量扫描通知中心数据库，并把 iPhone / 远程通知转成 `AppNotification`。
+/// 只读增量扫描通知中心数据库，把 iPhone 电话和 FaceTime 转成来电事件。
 /// 启动时记下当前最大 `rec_id`，不补发历史；数据库缺失或无权限时待机，权限恢复后重新对齐游标。
 public final class NotificationsWatcher: @unchecked Sendable {
-    public static let defaultBlockedBundleIDs: Set<String> = ["com.apple.MobileSMS"]
-
     private enum DBFailure: Error, Equatable {
         case missing
         case unauthorized
@@ -40,10 +36,6 @@ public final class NotificationsWatcher: @unchecked Sendable {
 
     private let databasePath: String
     private let ncprefsPath: String
-    private let onlyIPhoneNotifications: Bool
-    private let blockedBundleIDs: Set<String>
-    private let allowedBundleIDs: Set<String>?
-    private let appNameOverrides: [String: String]
     private let pollInterval: TimeInterval
     private let standbyRetryInterval: TimeInterval
     private struct FileStamp: Equatable {
@@ -56,8 +48,7 @@ public final class NotificationsWatcher: @unchecked Sendable {
         var wal: FileStamp
     }
 
-    private let onNotification: @Sendable (AppNotification) -> Void
-    private let onCallNotification: (@Sendable (String, String?, String?, String?) -> Void)?
+    private let onCall: (@Sendable (CallEvent) -> Void)?
     private let onHealthChange: (@Sendable (ModuleHealth) -> Void)?
     private let queueKey = DispatchSpecificKey<UInt8>()
     private let queue: DispatchQueue
@@ -73,31 +64,23 @@ public final class NotificationsWatcher: @unchecked Sendable {
     private var ncprefsMtime: Date?
     private var seenOrder: [String] = []
     private var seenSet: Set<String> = []
+    /// 当前还在振铃的来电 id。随后的未接通知沿用它。
+    private var openRingingCallID: String?
     private var health: ModuleHealth?
 
     public init(
         databasePath: String = NotificationsWatcher.defaultDatabasePath(),
         ncprefsPath: String? = nil,
-        onlyIPhoneNotifications: Bool = true,
-        blockedBundleIDs: Set<String> = NotificationsWatcher.defaultBlockedBundleIDs,
-        allowedBundleIDs: Set<String>? = nil,
-        appNameOverrides: [String: String] = [:],
         pollInterval: TimeInterval = 15,
         standbyRetryInterval: TimeInterval = 30,
-        onNotification: @escaping @Sendable (AppNotification) -> Void,
-        onCallNotification: (@Sendable (_ bundleID: String, _ title: String?, _ subtitle: String?, _ body: String?) -> Void)? = nil,
+        onCall: (@Sendable (CallEvent) -> Void)? = nil,
         onHealthChange: (@Sendable (ModuleHealth) -> Void)? = nil
     ) {
         self.databasePath = databasePath
         self.ncprefsPath = ncprefsPath ?? Self.defaultNcprefsPath()
-        self.onlyIPhoneNotifications = onlyIPhoneNotifications
-        self.blockedBundleIDs = blockedBundleIDs
-        self.allowedBundleIDs = allowedBundleIDs
-        self.appNameOverrides = appNameOverrides
         self.pollInterval = max(0.02, pollInterval)
         self.standbyRetryInterval = max(0.02, standbyRetryInterval)
-        self.onNotification = onNotification
-        self.onCallNotification = onCallNotification
+        self.onCall = onCall
         self.onHealthChange = onHealthChange
         let queue = DispatchQueue(label: "macbridge.notifications", qos: .utility)
         queue.setSpecific(key: queueKey, value: 1)
@@ -120,27 +103,6 @@ public final class NotificationsWatcher: @unchecked Sendable {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Preferences/com.apple.ncprefs.plist")
             .path
-    }
-
-    /// 显示名优先级：用户覆盖 → 本机 Bundle 本地化名 → 通知 hint → Bundle ID 末段。
-    public static func friendlyAppName(
-        bundleID: String,
-        hint: String?,
-        overrides: [String: String] = [:]
-    ) -> String {
-        if let override = overrideName(bundleID, overrides: overrides) {
-            return override
-        }
-        if let localized = localizedApplicationName(bundleID) {
-            return localized
-        }
-        if let hint {
-            let trimmed = hint.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, trimmed.caseInsensitiveCompare(bundleID) != .orderedSame {
-                return trimmed
-            }
-        }
-        return cleanedBundleTail(bundleID)
     }
 
     public func start() {
@@ -175,7 +137,7 @@ public final class NotificationsWatcher: @unchecked Sendable {
         armedInterval = -1
     }
 
-    /// 解析 `record.data`。兼容 `req.titl/subt/body/iden/srce` 以及平铺的 `title/subtitle/body`。损坏数据返回 nil。
+    /// 解析 `record.data`。苹果这条记录既有 `req.titl/subt/body`，也有平铺的 `title/subtitle/body`。损坏数据返回 nil。
     public static func parseRecordPlist(_ data: Data, fallbackBundleID: String?) -> ParsedNotification? {
         guard !data.isEmpty else { return nil }
         let rootObject: Any
@@ -196,7 +158,6 @@ public final class NotificationsWatcher: @unchecked Sendable {
             title: firstString(req, ["titl", "title"]) ?? firstString(root, ["titl", "title"]),
             subtitle: firstString(req, ["subt", "subtitle"]) ?? firstString(root, ["subt", "subtitle"]),
             body: firstString(req, ["body"]) ?? firstString(root, ["body"]),
-            appName: firstString(root, ["appName", "appn", "dnam"]) ?? firstString(req, ["appName", "appn", "dnam"]),
             isRemoteOrIPhone: isRemoteNotification(root: root, req: req)
         )
     }
@@ -371,43 +332,35 @@ public final class NotificationsWatcher: @unchecked Sendable {
     }
 
     private func deliver(_ parsed: ParsedNotification, recID: Int64) {
-        if CallBundles.matches(parsed.bundleID) {
-            guard let callback = onCallNotification else { return }
-            let bundleID = parsed.bundleID
-            let title = parsed.title
-            let subtitle = parsed.subtitle
-            let body = parsed.body
-            DispatchQueue.global(qos: .utility).async {
-                callback(bundleID, title, subtitle, body)
-            }
-            return
-        }
-        if isBlocked(parsed.bundleID) { return }
-        if let allowedBundleIDs, !containsBundle(allowedBundleIDs, parsed.bundleID) { return }
-        if onlyIPhoneNotifications && !parsed.isRemoteOrIPhone && !iphoneBundles.contains(parsed.bundleID.lowercased()) {
-            return
-        }
-        if parsed.title == nil, parsed.subtitle == nil, parsed.body == nil { return }
-
+        guard isIPhone(parsed) else { return }
         let notifID = parsed.notifID ?? "rec-\(recID)"
         guard remember(notifID) else { return }
-        let note = AppNotification(
-            notif_id: notifID,
-            bundle_id: parsed.bundleID,
-            app_name: Self.friendlyAppName(
-                bundleID: parsed.bundleID,
-                hint: parsed.appName,
-                overrides: appNameOverrides
-            ),
+
+        if var call = CallNotice.event(
+            callID: notifID,
+            bundleID: parsed.bundleID,
             title: parsed.title,
             subtitle: parsed.subtitle,
-            body: parsed.body,
-            icon_hash: nil
-        )
-        let callback = onNotification
-        DispatchQueue.global(qos: .utility).async {
-            callback(note)
+            body: parsed.body
+        ) {
+            if call.state == "missed", let openID = openRingingCallID {
+                call.call_id = openID
+                openRingingCallID = nil
+            } else if call.state == "ringing" {
+                openRingingCallID = call.call_id
+            }
+            guard let callback = onCall else { return }
+            let event = call
+            DispatchQueue.global(qos: .utility).async {
+                callback(event)
+            }
         }
+    }
+
+    /// iPhone 转发的记录，或者 Bundle 出现在通知中心「来自 iPhone」的应用集合里。
+    /// Mac 本机应用不在这个集合里，也没有远程标记，直接丢掉。
+    private func isIPhone(_ parsed: ParsedNotification) -> Bool {
+        parsed.isRemoteOrIPhone || iphoneBundles.contains(parsed.bundleID.lowercased())
     }
 
     private func remember(_ id: String) -> Bool {
@@ -422,14 +375,6 @@ public final class NotificationsWatcher: @unchecked Sendable {
             seenOrder.removeFirst(overflow)
         }
         return true
-    }
-
-    private func isBlocked(_ bundleID: String) -> Bool {
-        containsBundle(blockedBundleIDs, bundleID)
-    }
-
-    private func containsBundle(_ set: Set<String>, _ bundleID: String) -> Bool {
-        set.contains(bundleID) || set.contains { $0.caseInsensitiveCompare(bundleID) == .orderedSame }
     }
 
     private func reloadIPhoneBundles() {
@@ -609,73 +554,5 @@ public final class NotificationsWatcher: @unchecked Sendable {
             return out
         }
         return nil
-    }
-
-    private final class BundleNameCache: @unchecked Sendable {
-        let lock = NSLock()
-        var names: [String: String] = [:]
-    }
-
-    private static let bundleNameCache = BundleNameCache()
-
-    private static func overrideName(_ bundleID: String, overrides: [String: String]) -> String? {
-        if let exact = nonEmptyName(overrides[bundleID]) {
-            return exact
-        }
-        for (key, value) in overrides where key.caseInsensitiveCompare(bundleID) == .orderedSame {
-            if let name = nonEmptyName(value) {
-                return name
-            }
-        }
-        return nil
-    }
-
-    private static func localizedApplicationName(_ bundleID: String) -> String? {
-        bundleNameCache.lock.lock()
-        if let cached = bundleNameCache.names[bundleID] {
-            bundleNameCache.lock.unlock()
-            return cached.isEmpty ? nil : cached
-        }
-        bundleNameCache.lock.unlock()
-        let resolved = readLocalizedApplicationName(bundleID) ?? ""
-        bundleNameCache.lock.lock()
-        bundleNameCache.names[bundleID] = resolved
-        bundleNameCache.lock.unlock()
-        return resolved.isEmpty ? nil : resolved
-    }
-
-    private static func readLocalizedApplicationName(_ bundleID: String) -> String? {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
-              let bundle = Bundle(url: url) else {
-            return nil
-        }
-        if let name = nonEmptyName(bundle.localizedInfoDictionary?["CFBundleDisplayName"]) {
-            return name
-        }
-        if let name = nonEmptyName(bundle.infoDictionary?["CFBundleDisplayName"]) {
-            return name
-        }
-        if let name = nonEmptyName(bundle.localizedInfoDictionary?["CFBundleName"]) {
-            return name
-        }
-        if let name = nonEmptyName(bundle.infoDictionary?["CFBundleName"]) {
-            return name
-        }
-        return nil
-    }
-
-    private static func nonEmptyName(_ value: Any?) -> String? {
-        guard let text = value as? String else { return nil }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private static func cleanedBundleTail(_ bundleID: String) -> String {
-        let tail = bundleID.split(separator: ".").last.map(String.init) ?? bundleID
-        let cleaned = tail
-            .replacingOccurrences(of: "_", with: " ")
-            .replacingOccurrences(of: "-", with: " ")
-        let collapsed = cleaned.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return collapsed.isEmpty ? bundleID : collapsed
     }
 }

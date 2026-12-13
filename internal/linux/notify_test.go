@@ -3,7 +3,11 @@ package linux
 import (
 	"io"
 	"log/slog"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/godbus/dbus/v5"
 
 	"github.com/iceunlim/macbridge/internal/protocol"
 )
@@ -12,7 +16,6 @@ func TestNotifyWithoutDBusDoesNotPanic(t *testing.T) {
 	n := NewNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)), func(string) {})
 	n.NotifySMS(nil)
 	n.NotifyCall(nil)
-	n.NotifyApp(nil)
 
 	n.NotifySMS(&protocol.SMSReceived{
 		MessageID:    "1",
@@ -21,11 +24,7 @@ func TestNotifyWithoutDBusDoesNotPanic(t *testing.T) {
 		OTPCode:      "123456",
 	})
 	n.NotifyCall(&protocol.CallEvent{CallID: "c1", State: "ringing", Service: "facetime"})
-	n.NotifyCall(&protocol.CallEvent{CallID: "c1", State: "answered"})
-	n.NotifyCall(&protocol.CallEvent{CallID: "c1", State: "ended"})
 	n.NotifyCall(&protocol.CallEvent{CallID: "c2", State: "missed"})
-	n.NotifyCall(&protocol.CallEvent{CallID: "c3", State: "busy"})
-	n.NotifyApp(&protocol.AppNotification{NotifID: "n1", BundleID: "com.tencent.xin", AppName: "微信", Title: "你好"})
 }
 
 func TestSMSCallAndAppTextFallsBackWhenFieldsAreEmpty(t *testing.T) {
@@ -38,9 +37,6 @@ func TestSMSCallAndAppTextFallsBackWhenFieldsAreEmpty(t *testing.T) {
 		unknownCaller  string
 		faceTime       string
 		incoming       string
-		missed         string
-		dismiss        string
-		emptyApp       string
 	}{
 		{
 			locale:         "en_US.UTF-8",
@@ -51,9 +47,6 @@ func TestSMSCallAndAppTextFallsBackWhenFieldsAreEmpty(t *testing.T) {
 			unknownCaller:  "Unknown Caller",
 			faceTime:       "FaceTime Call",
 			incoming:       "Incoming Call",
-			missed:         "Missed Call",
-			dismiss:        "Dismiss",
-			emptyApp:       "iPhone Notification",
 		},
 		{
 			locale:         "zh_CN.UTF-8",
@@ -64,9 +57,6 @@ func TestSMSCallAndAppTextFallsBackWhenFieldsAreEmpty(t *testing.T) {
 			unknownCaller:  "未知来电",
 			faceTime:       "FaceTime 来电",
 			incoming:       "iPhone 来电",
-			missed:         "未接来电",
-			dismiss:        "忽略",
-			emptyApp:       "iPhone 通知",
 		},
 	}
 
@@ -119,30 +109,6 @@ func TestSMSCallAndAppTextFallsBackWhenFieldsAreEmpty(t *testing.T) {
 			if callServiceLabel(&protocol.CallEvent{Service: "cellular"}) != tc.incoming {
 				t.Fatal("cellular label mismatch")
 			}
-			if missedCallSummary() != tc.missed {
-				t.Fatalf("missed summary = %q", missedCallSummary())
-			}
-			dismiss := dismissAction()
-			if len(dismiss) != 2 || dismiss[0] != "dismiss" || dismiss[1] != tc.dismiss {
-				t.Fatalf("dismiss action = %#v", dismiss)
-			}
-
-			appName, title, body, ok := appNoteText(&protocol.AppNotification{
-				NotifID:  "n",
-				BundleID: "com.tencent.xin",
-				Subtitle: "副标题",
-				Body:     "正文",
-			})
-			if !ok || appName != "com.tencent.xin" || title != "com.tencent.xin" || body != "副标题\n正文" {
-				t.Fatalf("app text = %q %q %q", appName, title, body)
-			}
-			appName, title, body, ok = appNoteText(&protocol.AppNotification{NotifID: "n2", Subtitle: "只有副标题"})
-			if !ok || appName != tc.emptyApp || title != tc.emptyApp || body != "只有副标题" {
-				t.Fatalf("empty app text = %q %q %q", appName, title, body)
-			}
-			if _, _, _, ok := appNoteText(nil); ok {
-				t.Fatal("nil app notification should not compose")
-			}
 		})
 	}
 }
@@ -169,16 +135,6 @@ func TestPayloadFromMacMatchesNotifierFields(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	noteRaw := []byte(`{"type":"app_notification","ts":1,"app_notification":{"notif_id":"n","bundle_id":"com.tencent.xin","app_name":"微信","title":"你好","subtitle":"副标题","body":"正文"}}`)
-	notePayload, err := protocol.DecodePayload(noteRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	appName, title, body, ok := appNoteText(notePayload.AppNotification)
-	if !ok || appName != "微信" || title != "你好" || body != "副标题\n正文" {
-		t.Fatalf("decoded app = %q %q %q", appName, title, body)
-	}
-
 	locales := []struct {
 		locale    string
 		summary   string
@@ -199,5 +155,149 @@ func TestPayloadFromMacMatchesNotifierFields(t *testing.T) {
 				t.Fatalf("decoded call label = %q", callServiceLabel(callPayload.Call))
 			}
 		})
+	}
+}
+
+type notifProbe struct {
+	mu     sync.Mutex
+	next   uint32
+	sent   []uint32
+	closed []uint32
+	signal chan uint32
+}
+
+func (p *notifProbe) send(string, uint32, string, string, string, []string, byte, int32) (uint32, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.next++
+	p.sent = append(p.sent, p.next)
+	return p.next, nil
+}
+
+func (p *notifProbe) close(id uint32) {
+	p.mu.Lock()
+	p.closed = append(p.closed, id)
+	ch := p.signal
+	p.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- id:
+		default:
+		}
+	}
+}
+
+func newProbeNotifier(ring time.Duration) (*Notifier, *notifProbe) {
+	p := &notifProbe{signal: make(chan uint32, 4)}
+	n := NewNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	n.ringFor = ring
+	n.sendNotification = p.send
+	n.closeNotification = p.close
+	return n, p
+}
+
+func TestRingingCallClosesItself(t *testing.T) {
+	n, p := newProbeNotifier(20 * time.Millisecond)
+	n.NotifyCall(&protocol.CallEvent{CallID: "c1", State: "ringing", CallerName: "Ada"})
+	select {
+	case id := <-p.signal:
+		if id == 0 {
+			t.Fatal("ring timer closed a zero notification id")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ringing notification was not closed")
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.activeCalls) != 0 || len(n.callTimers) != 0 {
+		t.Fatal("ring timer should forget the call after closing it")
+	}
+}
+
+func TestMissedCallClosesTheRingingNotification(t *testing.T) {
+	n, p := newProbeNotifier(time.Hour)
+	n.NotifyCall(&protocol.CallEvent{CallID: "c1", State: "ringing", CallerName: "Ada"})
+	n.NotifyCall(&protocol.CallEvent{CallID: "c1", State: "missed", CallerName: "Ada"})
+
+	p.mu.Lock()
+	sent := len(p.sent)
+	closed := append([]uint32(nil), p.closed...)
+	p.mu.Unlock()
+	if sent != 2 {
+		t.Fatalf("ring and missed call should both be posted, sent %d", sent)
+	}
+	if len(closed) != 1 || closed[0] == 0 {
+		t.Fatalf("missed call should close the ringing notification, closed %#v", closed)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if _, ok := n.callTimers["c1"]; ok {
+		t.Fatal("missed call should cancel the ring timer")
+	}
+	if _, ok := n.activeCalls["c1"]; ok {
+		t.Fatal("missed call should forget the ringing notification")
+	}
+}
+
+func TestClosingTheNotificationCancelsTheRingTimer(t *testing.T) {
+	n, p := newProbeNotifier(150 * time.Millisecond)
+	n.NotifyCall(&protocol.CallEvent{CallID: "c1", State: "ringing", CallerName: "Ada"})
+	p.mu.Lock()
+	if len(p.sent) != 1 {
+		p.mu.Unlock()
+		t.Fatal("expected one ringing notification")
+	}
+	id := p.sent[0]
+	p.mu.Unlock()
+
+	n.handleSignal(&dbus.Signal{
+		Name: dbusNotifIfc + ".NotificationClosed",
+		Body: []any{id},
+	})
+	n.mu.Lock()
+	if len(n.callTimers) != 0 || len(n.activeCalls) != 0 {
+		n.mu.Unlock()
+		t.Fatal("closing the notification should cancel the ring timer")
+	}
+	n.mu.Unlock()
+
+	select {
+	case got := <-p.signal:
+		t.Fatalf("cancelled ring timer still closed notification %d", got)
+	case <-time.After(250 * time.Millisecond):
+	}
+}
+
+func TestStaleRingTimerDoesNotCloseTheReplacement(t *testing.T) {
+	n, p := newProbeNotifier(time.Hour)
+	var armed []func()
+	n.schedule = func(_ time.Duration, fn func()) *time.Timer {
+		// 真正的回调由测试在重新振铃之后手动调用，模拟 Stop 没赶上的旧计时器。
+		armed = append(armed, fn)
+		timer := time.NewTimer(time.Hour)
+		timer.Stop()
+		return timer
+	}
+	n.NotifyCall(&protocol.CallEvent{CallID: "c1", State: "ringing", CallerName: "Ada"})
+	n.NotifyCall(&protocol.CallEvent{CallID: "c1", State: "ringing", CallerName: "Ada"})
+	if len(armed) != 2 {
+		t.Fatalf("each ring should arm its own timer, got %d", len(armed))
+	}
+	armed[0]()
+
+	p.mu.Lock()
+	closed := append([]uint32(nil), p.closed...)
+	sent := append([]uint32(nil), p.sent...)
+	p.mu.Unlock()
+	if len(sent) != 2 {
+		t.Fatalf("expected two ringing notifications, sent %#v", sent)
+	}
+	if len(closed) != 1 || closed[0] != sent[0] {
+		t.Fatalf("stale timer should only have closed the first ring via stopRing, closed %#v sent %#v", closed, sent)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.activeCalls["c1"] != sent[1] {
+		t.Fatalf("replacement ring should stay active, active=%d want %d", n.activeCalls["c1"], sent[1])
 	}
 }

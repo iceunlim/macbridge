@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import MacBridgeCore
 
-/// 按配置挂载剪贴板、短信、来电、通知。各模块独立启停；某个模块待机只更新状态，不弹窗、不拖垮其他模块。
+/// 按配置挂载剪贴板、短信和来电。各模块独立启停；某个模块待机只更新状态，不弹窗、不拖垮其他模块。
 final class CaptureModules: @unchecked Sendable {
     let contacts: ContactResolver
     private let config: AgentConfig
@@ -15,7 +15,6 @@ final class CaptureModules: @unchecked Sendable {
     private var started = false
     private var clipboard: ClipboardWatcher?
     private var messages: MessagesWatcher?
-    private var calls: CallWatcher?
     private var notifications: NotificationsWatcher?
 
     init(
@@ -73,41 +72,24 @@ final class CaptureModules: @unchecked Sendable {
         }
 
         if config.enable_calls {
-            calls = CallWatcher(onEvent: { [weak self] event in
-                self?.forward(Payload(type: ProtocolConst.msgTypeCall, call: event))
-            }, onHealthChange: { [weak self] health in
-                self?.onHealth(.calls, health)
-            })
-        }
-
-        if config.enable_notifications {
             notifications = NotificationsWatcher(
-                onlyIPhoneNotifications: config.only_iphone_notifications,
-                blockedBundleIDs: Set(config.blocked_notification_bundles),
-                allowedBundleIDs: config.allowed_notification_bundles.map { Set($0) },
-                appNameOverrides: config.app_name_overrides,
-                onNotification: { [weak self] note in
-                    self?.forward(Payload(type: ProtocolConst.msgTypeAppNotification, app_notification: note))
-                },
-                onCallNotification: { [weak self] bundleID, title, subtitle, body in
-                    self?.calls?.ingestCallNotification(bundleID: bundleID, title: title, subtitle: subtitle, body: body)
+                onCall: { [weak self] event in
+                    self?.forward(Payload(type: ProtocolConst.msgTypeCall, call: event))
                 },
                 onHealthChange: { [weak self] health in
-                    self?.onHealth(.notifications, health)
+                    self?.onHealth(.calls, health)
                 }
             )
         }
 
         clipboard?.start()
         messages?.start()
-        calls?.start()
         notifications?.start()
     }
 
     func stop() {
         clipboard?.stop()
         messages?.stop()
-        calls?.stop()
         notifications?.stop()
         lock.lock()
         started = false
@@ -127,9 +109,10 @@ final class CaptureModules: @unchecked Sendable {
         return paused
     }
 
-    func applyRemoteClipboard(mime: String, text: String?, rawBytes: Data) {
-        guard config.enable_clipboard, !isPaused() else { return }
-        clipboard?.applyRemote(mime: mime, text: text, rawBytes: rawBytes)
+    @discardableResult
+    func applyRemoteClipboard(mime: String, text: String?, rawBytes: Data) -> Bool {
+        guard config.enable_clipboard, !isPaused() else { return false }
+        return clipboard?.applyRemote(mime: mime, text: text, rawBytes: rawBytes) ?? false
     }
 
     private func forward(_ payload: Payload) {
@@ -138,7 +121,7 @@ final class CaptureModules: @unchecked Sendable {
     }
 }
 
-// 轻量控制器，同时支撑 CLI 模式与菜单栏常驻 App 模式。
+/// 菜单栏控制器：连接中继，采集剪贴板、短信和来电，并维护状态菜单。
 @MainActor
 final class MenuBarController: NSObject, NSApplicationDelegate {
     private let store = IdentityStore()
@@ -147,19 +130,22 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
     private var config: AgentConfig?
     private var relayClient: RelayClient?
     private var modules: CaptureModules?
+    private var focusWatcher: FocusWatcher?
+    private var focusSessionReady = false
+    private var lastSentFocus: Bool?
+    private var lastClipboard: Payload?
+    private var settingsWindow: SettingsWindow?
 
     private var statusItem: NSStatusItem!
     private var connStatusMenuItem: NSMenuItem!
     private var clipboardStatusItem: NSMenuItem!
     private var smsStatusItem: NSMenuItem!
     private var callStatusItem: NSMenuItem!
-    private var notificationStatusItem: NSMenuItem!
     private var pauseMenuItem: NSMenuItem!
     private var currentStatus = BridgeStatus()
     private var connectionHold: ConnectionHold = .followRelay
     private var smsHealth: ModuleHealth?
     private var callHealth: ModuleHealth?
-    private var notificationHealth: ModuleHealth?
 
     private enum ConnectionHold {
         case followRelay
@@ -184,6 +170,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        focusWatcher?.stop()
         modules?.stop()
         relayClient?.stop()
     }
@@ -202,15 +189,13 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
         clipboardStatusItem = disabledStatusItem(L10n.moduleLine(.clipboard, enabled: false, health: nil, paused: false))
         smsStatusItem = disabledStatusItem(L10n.moduleLine(.sms, enabled: false, health: nil, paused: false))
         callStatusItem = disabledStatusItem(L10n.moduleLine(.calls, enabled: false, health: nil, paused: false))
-        notificationStatusItem = disabledStatusItem(L10n.moduleLine(.notifications, enabled: false, health: nil, paused: false))
         menu.addItem(clipboardStatusItem)
         menu.addItem(smsStatusItem)
         menu.addItem(callStatusItem)
-        menu.addItem(notificationStatusItem)
 
         menu.addItem(.separator())
 
-        pauseMenuItem = NSMenuItem(title: L10n.pauseMenuTitle(paused: false, clipboard: true, sms: true, calls: true, notifications: true), action: #selector(togglePause), keyEquivalent: "p")
+        pauseMenuItem = NSMenuItem(title: L10n.pauseMenuTitle(paused: false, clipboard: true, sms: true, calls: true), action: #selector(togglePause), keyEquivalent: "p")
         pauseMenuItem.target = self
         menu.addItem(pauseMenuItem)
 
@@ -223,6 +208,10 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
         menu.addItem(copyPubItem)
 
         menu.addItem(.separator())
+
+        let settingsItem = NSMenuItem(title: L10n.settings(), action: #selector(openSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
 
         let quitItem = NSMenuItem(title: L10n.quit(), action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
@@ -239,23 +228,6 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
             return
         }
         let id = identity!
-        let capture = CaptureModules(
-            config: cfg,
-            deviceID: id.deviceID,
-            contacts: contacts,
-            send: { [weak self] payload in
-                Task { @MainActor in
-                    self?.relayClient?.sendPayload(payload)
-                }
-            },
-            onHealth: { [weak self] module, health in
-                Task { @MainActor in
-                    self?.applyModuleHealth(module, health)
-                }
-            }
-        )
-        modules = capture
-
         do {
             let client = try RelayClient(
                 config: cfg,
@@ -267,8 +239,22 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
                 },
                 onStatusChange: { [weak self] st in
                     Task { @MainActor in
-                        self?.currentStatus = st
-                        self?.refreshMenuStatus()
+                        guard let self else { return }
+                        self.currentStatus = st
+                        if !st.e2eeReady {
+                            self.focusSessionReady = false
+                            self.lastSentFocus = nil
+                        }
+                        self.refreshMenuStatus()
+                    }
+                },
+                onSessionReady: { [weak self] deviceID in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.focusSessionReady = true
+                        self.publishFocus(force: true, onlyDeviceID: deviceID)
+                        self.publishSettings(onlyDeviceID: deviceID)
+                        self.replayClipboard(to: deviceID)
                     }
                 }
             )
@@ -278,26 +264,117 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
             connectionHold = .configError(error.localizedDescription)
             connStatusMenuItem.title = L10n.connectionConfigError(error.localizedDescription)
         }
+        reloadCapture()
+        let watcher = FocusWatcher { [weak self] _ in
+            Task { @MainActor in
+                self?.publishFocus(force: false)
+            }
+        }
+        focusWatcher = watcher
+        watcher.start()
+        refreshMenuStatus()
+    }
+
+    /// 静音变化时发给所有已建立会话的 Linux。后上线的那一台由会话就绪回调单独补发。
+    /// 暂停不拦截勿扰。相同的值在同一次会话里不重复群发。单播补发不改全局上次值。
+    private func publishFocus(force: Bool, onlyDeviceID: String? = nil) {
+        guard focusSessionReady, let value = focusWatcher?.current() else { return }
+        let plan = FocusPublish.plan(force: force, unicast: onlyDeviceID != nil, lastSent: lastSentFocus, value: value)
+        guard plan.send else { return }
+        lastSentFocus = plan.lastSent
+        relayClient?.sendPayload(Payload(
+            type: ProtocolConst.msgTypeDoNotDisturb,
+            dnd: DoNotDisturbState(enabled: value)
+        ), onlyDeviceID: onlyDeviceID)
+    }
+
+    private func publishSettings(onlyDeviceID: String? = nil) {
+        guard focusSessionReady, let cfg = config else { return }
+        relayClient?.sendPayload(Payload(
+            type: ProtocolConst.msgTypeSettingsSync,
+            settings: cfg.sharedSettings()
+        ), onlyDeviceID: onlyDeviceID)
+    }
+
+    private func commitSettings(_ updated: AgentConfig) {
+        config = updated
+        try? store.saveConfig(updated)
+        reloadCapture()
+        publishSettings()
+    }
+
+    private func reloadCapture() {
+        guard let cfg = config, let id = identity else { return }
+        modules?.stop()
+        let capture = CaptureModules(
+            config: cfg,
+            deviceID: id.deviceID,
+            contacts: contacts,
+            send: { [weak self] payload in
+                Task { @MainActor in
+                    self?.rememberClipboard(payload)
+                    self?.relayClient?.sendPayload(payload)
+                }
+            },
+            onHealth: { [weak self] module, health in
+                Task { @MainActor in
+                    self?.applyModuleHealth(module, health)
+                }
+            }
+        )
+        modules = capture
         capture.start()
         refreshMenuStatus()
     }
 
+    @objc private func openSettings() {
+        guard let cfg = config else { return }
+        let window = SettingsWindow(config: cfg) { [weak self] updated in
+            self?.commitSettings(updated)
+        }
+        settingsWindow = window
+        window.show()
+    }
+
     private func applyInbound(_ payload: Payload, localDeviceID: String) {
+        if payload.type == ProtocolConst.msgTypeSettingsUpdate, let settings = payload.settings, let cfg = config {
+            commitSettings(cfg.applying(settings))
+            return
+        }
         guard payload.type == ProtocolConst.msgTypeClipboard, let clip = payload.clipboard else { return }
         guard clip.origin_device_id != localDeviceID else { return }
         guard config?.enable_clipboard == true, modules?.isPaused() != true else { return }
+        let wrote: Bool
         if clip.mime.hasPrefix("text/"), let txt = clip.text {
-            modules?.applyRemoteClipboard(mime: clip.mime, text: txt, rawBytes: Data(txt.utf8))
+            wrote = modules?.applyRemoteClipboard(mime: clip.mime, text: txt, rawBytes: Data(txt.utf8)) ?? false
         } else if let b64 = clip.data_b64, let raw = Data(base64Encoded: b64) {
-            modules?.applyRemoteClipboard(mime: clip.mime, text: nil, rawBytes: raw)
+            wrote = modules?.applyRemoteClipboard(mime: clip.mime, text: nil, rawBytes: raw) ?? false
+        } else {
+            wrote = false
         }
+        // 写进本机剪贴板后，把同一份转给其他 Linux。来源设备不收回，避免自己的复制再触发一次。
+        if wrote {
+            rememberClipboard(payload)
+            relayClient?.sendPayload(payload, exceptDeviceID: clip.origin_device_id)
+        }
+    }
+
+    private func rememberClipboard(_ payload: Payload) {
+        guard payload.type == ProtocolConst.msgTypeClipboard, payload.clipboard != nil else { return }
+        lastClipboard = payload
+    }
+
+    /// 后连上的 Linux 立刻拿到当前剪贴板、设置和勿扰，不必等下一次变化。
+    private func replayClipboard(to deviceID: String) {
+        guard let localID = identity?.deviceID else { return }
+        guard let payload = ClipboardReplay.forDevice(lastClipboard, deviceID: deviceID, localDeviceID: localID) else { return }
+        relayClient?.sendPayload(payload, onlyDeviceID: deviceID)
     }
 
     private func applyModuleHealth(_ module: L10n.Module, _ health: ModuleHealth) {
         switch module {
         case .sms: smsHealth = health
         case .calls: callHealth = health
-        case .notifications: notificationHealth = health
         case .clipboard: break
         }
         refreshMenuStatus()
@@ -309,13 +386,11 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
         clipboardStatusItem.title = L10n.moduleLine(.clipboard, enabled: cfg?.enable_clipboard == true, health: .active, paused: paused)
         smsStatusItem.title = L10n.moduleLine(.sms, enabled: cfg?.enable_sms == true, health: smsHealth, paused: false)
         callStatusItem.title = L10n.moduleLine(.calls, enabled: cfg?.enable_calls == true, health: callHealth, paused: false)
-        notificationStatusItem.title = L10n.moduleLine(.notifications, enabled: cfg?.enable_notifications == true, health: notificationHealth, paused: false)
         pauseMenuItem.title = L10n.pauseMenuTitle(
             paused: paused,
             clipboard: cfg?.enable_clipboard == true,
             sms: cfg?.enable_sms == true,
-            calls: cfg?.enable_calls == true,
-            notifications: cfg?.enable_notifications == true
+            calls: cfg?.enable_calls == true
         )
         switch connectionHold {
         case .needsPairing:
@@ -373,19 +448,6 @@ func parseArgValue(_ flag: String, in args: [String]) -> String? {
     return args[idx + 1]
 }
 
-final class LockedBox<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var _value: T?
-    var value: T? {
-        get { lock.lock(); defer { lock.unlock() }; return _value }
-        set { lock.lock(); defer { lock.unlock() }; _value = newValue }
-    }
-}
-
-private func healthText(_ health: ModuleHealth) -> String {
-    L10n.healthSummary(health)
-}
-
 @MainActor
 func runCLIOrMenuBar() {
     let args = Array(CommandLine.arguments.dropFirst())
@@ -424,93 +486,42 @@ func runCLIOrMenuBar() {
     case "pair":
         do {
             let (id, _) = try store.loadOrCreateIdentity()
-            let cfg: AgentConfig
+            let existing = try? store.loadConfig()
+            let relayURL: String
+            let pairID: String
+            let peerPub: String
             if let code = parseArgValue("--code", in: args) {
                 let bundle = try PairBundle.decodePairingString(code)
-                cfg = AgentConfig(relay_url: bundle.relay_url, pair_id: bundle.pair_id, peer_pub: bundle.peer_pub)
+                guard AgentConfig.isLinuxPairingRole(bundle.peer_role) else {
+                    fputs("pair failed: pairing code must come from Linux\n", stderr)
+                    exit(1)
+                }
+                relayURL = bundle.relay_url
+                pairID = bundle.pair_id
+                peerPub = bundle.peer_pub
             } else {
-                guard let relayURL = parseArgValue("--relay", in: args),
-                      let peerPub = parseArgValue("--peer-pub", in: args) else {
+                guard let relay = parseArgValue("--relay", in: args),
+                      let pub = parseArgValue("--peer-pub", in: args) else {
                     fputs("Usage: MacBridgeAgent pair --code <macbridge1:...> OR --relay <wss://...> --peer-pub <b64> [--pair-id default]\n", stderr)
                     exit(1)
                 }
-                let pairID = parseArgValue("--pair-id", in: args) ?? "default"
-                cfg = AgentConfig(relay_url: relayURL, pair_id: pairID, peer_pub: peerPub)
+                relayURL = relay
+                pairID = parseArgValue("--pair-id", in: args) ?? "default"
+                peerPub = pub
             }
-            let linuxPub = try IdentityKeyPair.parsePublicKey(base64: cfg.peer_pub)
+            let (cfg, fingerprint) = try AgentConfig.mergingLinuxPeer(
+                existing: existing,
+                relayURL: relayURL,
+                pairID: pairID,
+                peerPub: peerPub,
+                localPublicKey: id.publicKey.rawRepresentation
+            )
             try store.saveConfig(cfg)
-            let fp = IdentityKeyPair.pairFingerprint(pubA: id.publicKey.rawRepresentation, pubB: linuxPub.rawRepresentation)
             print("配对配置已写入: \(store.configFileURL.path)")
-            print("双端安全核对指纹: \(fp)")
+            print("双端安全核对指纹: \(fingerprint)")
             print("本机 Mac Public Key (填入 Relay): \(id.publicBase64)")
         } catch {
             fputs("pair failed: \(error)\n", stderr)
-            exit(1)
-        }
-
-    case "run-headless":
-        do {
-            let (id, _) = try store.loadOrCreateIdentity()
-            let cfg: AgentConfig
-            if let customCfg = parseArgValue("--config", in: args) {
-                let raw = try Data(contentsOf: URL(fileURLWithPath: customCfg))
-                cfg = try JSONDecoder().decode(AgentConfig.self, from: raw)
-            } else {
-                cfg = try store.loadConfig()
-            }
-
-            let clientBox = LockedBox<RelayClient>()
-            let contacts = ContactResolver()
-            let modules = CaptureModules(
-                config: cfg,
-                deviceID: id.deviceID,
-                contacts: contacts,
-                send: { payload in
-                    clientBox.value?.sendPayload(payload)
-                    switch payload.type {
-                    case ProtocolConst.msgTypeClipboard:
-                        fputs("[MacBridge] sent clipboard\n", stderr)
-                    case ProtocolConst.msgTypeSMS:
-                        fputs("[MacBridge] sent sms\n", stderr)
-                    case ProtocolConst.msgTypeCall:
-                        fputs("[MacBridge] sent call\n", stderr)
-                    case ProtocolConst.msgTypeAppNotification:
-                        fputs("[MacBridge] sent notification\n", stderr)
-                    default:
-                        break
-                    }
-                },
-                onHealth: { module, health in
-                    fputs("[MacBridge] \(L10n.moduleName(module)): \(healthText(health))\n", stderr)
-                }
-            )
-
-            let client = try RelayClient(
-                config: cfg,
-                identity: id,
-                onPayload: { payload in
-                    if payload.type == ProtocolConst.msgTypeClipboard, let clip = payload.clipboard {
-                        guard clip.origin_device_id != id.deviceID else { return }
-                        if clip.mime.hasPrefix("text/"), let txt = clip.text {
-                            modules.applyRemoteClipboard(mime: clip.mime, text: txt, rawBytes: Data(txt.utf8))
-                            fputs("[MacBridge] applied text clipboard from Fedora (\(txt.utf8.count) bytes)\n", stderr)
-                        } else if let b64 = clip.data_b64, let raw = Data(base64Encoded: b64) {
-                            modules.applyRemoteClipboard(mime: clip.mime, text: nil, rawBytes: raw)
-                            fputs("[MacBridge] applied binary clipboard from Fedora (\(raw.count) bytes)\n", stderr)
-                        }
-                    }
-                },
-                onStatusChange: { st in
-                    fputs("[MacBridge] status connected=\(st.connected) peerOnline=\(st.peerOnline) e2eeReady=\(st.e2eeReady)\n", stderr)
-                }
-            )
-            clientBox.value = client
-            modules.start()
-            client.start()
-            fputs("[MacBridge] headless agent running (device_id=\(id.deviceID), relay=\(cfg.relay_url))\n", stderr)
-            RunLoop.main.run()
-        } catch {
-            fputs("run-headless failed: \(error)\n", stderr)
             exit(1)
         }
 
@@ -520,7 +531,6 @@ func runCLIOrMenuBar() {
           (no args)     Start macOS Menu Bar app
           init          Generate/show Ed25519 identity key (add --relay wss://... to print pairing string)
           pair          Bind Fedora peer public key (--code <macbridge1:...> or --relay & --peer-pub)
-          run-headless  Run without GUI menu bar (useful for CLI testing)
         """)
     }
 }

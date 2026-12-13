@@ -12,7 +12,6 @@ public enum L10n {
         case clipboard
         case sms
         case calls
-        case notifications
     }
 
     private final class Holder: @unchecked Sendable {
@@ -45,14 +44,12 @@ public enum L10n {
             case .clipboard: return "剪贴板"
             case .sms: return "短信"
             case .calls: return "来电"
-            case .notifications: return "通知"
             }
         case .en:
             switch module {
             case .clipboard: return "Clipboard"
             case .sms: return "SMS"
             case .calls: return "Calls"
-            case .notifications: return "Notifications"
             }
         }
     }
@@ -80,21 +77,6 @@ public enum L10n {
             return join(name, label, language: lang)
         case nil:
             return join(name, lang == .zh ? "正在检查" : "Checking", language: lang)
-        }
-    }
-
-    public static func healthSummary(_ health: ModuleHealth, language: Language? = nil) -> String {
-        switch resolve(language) {
-        case .zh:
-            switch health {
-            case .active: return "活跃"
-            case .standby(let reason): return "待机：\(reason)"
-            }
-        case .en:
-            switch health {
-            case .active: return "Active"
-            case .standby(let reason): return "Standby: \(reason)"
-            }
         }
     }
 
@@ -133,14 +115,12 @@ public enum L10n {
         clipboard: Bool,
         sms: Bool,
         calls: Bool,
-        notifications: Bool,
         language: Language? = nil
     ) -> String {
         let scope = forwardingScope(
             clipboard: clipboard,
             sms: sms,
             calls: calls,
-            notifications: notifications,
             language: language
         )
         switch resolve(language) {
@@ -161,6 +141,10 @@ public enum L10n {
 
     public static func quit(language: Language? = nil) -> String {
         resolve(language) == .zh ? "退出 MacBridge" : "Quit MacBridge"
+    }
+
+    public static func settings(language: Language? = nil) -> String {
+        resolve(language) == .zh ? "设置…" : "Settings…"
     }
 
     public static func messagesDatabaseMissing(language: Language? = nil) -> String {
@@ -197,14 +181,6 @@ public enum L10n {
         resolve(language) == .zh ? "通知数据库无法读取" : "Notification database is unreadable"
     }
 
-    public static func callLogStartFailed(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "无法启动通话日志监听" : "Unable to start call log monitoring"
-    }
-
-    public static func callLogExited(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "通话日志监听已退出，正在重连" : "Call log monitor exited and is reconnecting"
-    }
-
     private static func resolve(_ language: Language?) -> Language {
         language ?? self.language
     }
@@ -217,7 +193,6 @@ public enum L10n {
         clipboard: Bool,
         sms: Bool,
         calls: Bool,
-        notifications: Bool,
         language: Language?
     ) -> String {
         let lang = resolve(language)
@@ -227,8 +202,7 @@ public enum L10n {
         }
         let forwarded = [
             sms ? moduleName(.sms, language: lang) : nil,
-            calls ? moduleName(.calls, language: lang) : nil,
-            notifications ? moduleName(.notifications, language: lang) : nil
+            calls ? moduleName(.calls, language: lang) : nil
         ].compactMap { $0 }
         if !forwarded.isEmpty {
             let body = forwarded.joined(separator: " / ")

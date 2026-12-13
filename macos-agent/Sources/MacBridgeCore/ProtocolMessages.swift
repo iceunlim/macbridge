@@ -19,8 +19,9 @@ public enum ProtocolConst {
     public static let msgTypeClipboard = "clipboard_sync"
     public static let msgTypeSMS = "sms_received"
     public static let msgTypeCall = "call_event"
-    public static let msgTypeAppNotification = "app_notification"
-    public static let msgTypeIconPayload = "icon_payload"
+    public static let msgTypeDoNotDisturb = "dnd_state"
+    public static let msgTypeSettingsSync = "settings_sync"
+    public static let msgTypeSettingsUpdate = "settings_update"
 
     public static let maxClipboardBytes = 10 * 1024 * 1024
     public static let pairCodePrefix = "macbridge1:"
@@ -37,6 +38,7 @@ public struct Envelope: Codable, Sendable {
     public var nonce: String?
     public var pair_id: String?
     public var device_id: String?
+    public var to: String?
     public var role: String?
     public var ts: Int64?
     public var sig: String?
@@ -55,6 +57,7 @@ public struct Envelope: Codable, Sendable {
         nonce: String? = nil,
         pair_id: String? = nil,
         device_id: String? = nil,
+        to: String? = nil,
         role: String? = nil,
         ts: Int64? = nil,
         sig: String? = nil,
@@ -72,6 +75,7 @@ public struct Envelope: Codable, Sendable {
         self.nonce = nonce
         self.pair_id = pair_id
         self.device_id = device_id
+        self.to = to
         self.role = role
         self.ts = ts
         self.sig = sig
@@ -92,8 +96,8 @@ public struct Payload: Codable, Sendable {
     public var clipboard: ClipboardSync?
     public var sms: SMSReceived?
     public var call: CallEvent?
-    public var app_notification: AppNotification?
-    public var icon: IconPayload?
+    public var dnd: DoNotDisturbState?
+    public var settings: SharedSettings?
 
     public init(
         type: String,
@@ -101,16 +105,16 @@ public struct Payload: Codable, Sendable {
         clipboard: ClipboardSync? = nil,
         sms: SMSReceived? = nil,
         call: CallEvent? = nil,
-        app_notification: AppNotification? = nil,
-        icon: IconPayload? = nil
+        dnd: DoNotDisturbState? = nil,
+        settings: SharedSettings? = nil
     ) {
         self.type = type
         self.ts = ts
         self.clipboard = clipboard
         self.sms = sms
         self.call = call
-        self.app_notification = app_notification
-        self.icon = icon
+        self.dnd = dnd
+        self.settings = settings
     }
 }
 
@@ -167,7 +171,7 @@ public struct SMSReceived: Codable, Sendable {
     }
 }
 
-public struct CallEvent: Codable, Sendable {
+public struct CallEvent: Codable, Sendable, Equatable {
     public var call_id: String
     public var state: String
     public var caller_name: String?
@@ -189,43 +193,52 @@ public struct CallEvent: Codable, Sendable {
     }
 }
 
-public struct AppNotification: Codable, Sendable {
-    public var notif_id: String
-    public var bundle_id: String
-    public var app_name: String
-    public var title: String?
-    public var subtitle: String?
-    public var body: String?
-    public var icon_hash: String?
+public struct DoNotDisturbState: Codable, Sendable, Equatable {
+    public var enabled: Bool
 
-    public init(
-        notif_id: String,
-        bundle_id: String,
-        app_name: String,
-        title: String? = nil,
-        subtitle: String? = nil,
-        body: String? = nil,
-        icon_hash: String? = nil
-    ) {
-        self.notif_id = notif_id
-        self.bundle_id = bundle_id
-        self.app_name = app_name
-        self.title = title
-        self.subtitle = subtitle
-        self.body = body
-        self.icon_hash = icon_hash
+    public init(enabled: Bool) {
+        self.enabled = enabled
     }
 }
 
-public struct IconPayload: Codable, Sendable {
-    public var icon_hash: String
-    public var mime: String
-    public var data_b64: String
+/// 两端一起改的设置。服务器地址、密码管理器忽略列表和 Linux 自动复制不在这里。
+public struct SharedSettings: Codable, Sendable, Equatable {
+    public var enable_clipboard: Bool
+    public var enable_sms: Bool
+    public var enable_calls: Bool
+    public var max_clip_bytes: Int
+    public var otp_keywords: [String]?
+    public var otp_patterns: [String]
+    public var otp_excluded_numbers: [String]
 
-    public init(icon_hash: String, mime: String, data_b64: String) {
-        self.icon_hash = icon_hash
-        self.mime = mime
-        self.data_b64 = data_b64
+    public init(
+        enable_clipboard: Bool,
+        enable_sms: Bool,
+        enable_calls: Bool,
+        max_clip_bytes: Int,
+        otp_keywords: [String]?,
+        otp_patterns: [String],
+        otp_excluded_numbers: [String]
+    ) {
+        self.enable_clipboard = enable_clipboard
+        self.enable_sms = enable_sms
+        self.enable_calls = enable_calls
+        self.max_clip_bytes = max_clip_bytes
+        self.otp_keywords = otp_keywords
+        self.otp_patterns = otp_patterns
+        self.otp_excluded_numbers = otp_excluded_numbers
+    }
+}
+
+public enum SettingsText {
+    public static func lines(_ text: String) -> [String] {
+        text.split(separator: "\n", omittingEmptySubsequences: false).map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }.filter { !$0.isEmpty }
+    }
+
+    public static func render(lines: [String]) -> String {
+        lines.joined(separator: "\n")
     }
 }
 
@@ -292,21 +305,17 @@ public struct AgentConfig: Codable, Sendable {
         "com.apple.Passwords",
         "com.apple.keychainaccess"
     ]
-    public static let defaultBlockedNotificationBundles = ["com.apple.MobileSMS"]
 
     public var relay_url: String
     public var pair_id: String
     public var peer_pub: String
+    /// 除第一台之外的 Linux 公钥。每把密钥单独一条端到端会话。
+    public var linux_pubs: [String]
     public var ignored_apps: [String]
     public var max_clip_bytes: Int
     public var enable_clipboard: Bool
     public var enable_sms: Bool
     public var enable_calls: Bool
-    public var enable_notifications: Bool
-    public var only_iphone_notifications: Bool
-    public var blocked_notification_bundles: [String]
-    public var allowed_notification_bundles: [String]?
-    public var app_name_overrides: [String: String]
     /// 为 nil 时使用内置核心词；配置后追加到核心词，不删除核心词。
     public var otp_keywords: [String]?
     public var otp_patterns: [String]
@@ -316,16 +325,12 @@ public struct AgentConfig: Codable, Sendable {
         relay_url: String,
         pair_id: String,
         peer_pub: String,
+        linux_pubs: [String] = [],
         ignored_apps: [String] = AgentConfig.defaultIgnoredApps,
         max_clip_bytes: Int = ProtocolConst.maxClipboardBytes,
         enable_clipboard: Bool = true,
         enable_sms: Bool = true,
         enable_calls: Bool = true,
-        enable_notifications: Bool = true,
-        only_iphone_notifications: Bool = true,
-        blocked_notification_bundles: [String] = AgentConfig.defaultBlockedNotificationBundles,
-        allowed_notification_bundles: [String]? = nil,
-        app_name_overrides: [String: String] = [:],
         otp_keywords: [String]? = nil,
         otp_patterns: [String] = [],
         otp_excluded_numbers: [String] = []
@@ -333,16 +338,12 @@ public struct AgentConfig: Codable, Sendable {
         self.relay_url = relay_url
         self.pair_id = pair_id
         self.peer_pub = peer_pub
+        self.linux_pubs = linux_pubs
         self.ignored_apps = ignored_apps
         self.max_clip_bytes = max_clip_bytes
         self.enable_clipboard = enable_clipboard
         self.enable_sms = enable_sms
         self.enable_calls = enable_calls
-        self.enable_notifications = enable_notifications
-        self.only_iphone_notifications = only_iphone_notifications
-        self.blocked_notification_bundles = blocked_notification_bundles
-        self.allowed_notification_bundles = allowed_notification_bundles
-        self.app_name_overrides = app_name_overrides
         self.otp_keywords = otp_keywords
         self.otp_patterns = otp_patterns
         self.otp_excluded_numbers = otp_excluded_numbers
@@ -352,16 +353,12 @@ public struct AgentConfig: Codable, Sendable {
         case relay_url
         case pair_id
         case peer_pub
+        case linux_pubs
         case ignored_apps
         case max_clip_bytes
         case enable_clipboard
         case enable_sms
         case enable_calls
-        case enable_notifications
-        case only_iphone_notifications
-        case blocked_notification_bundles
-        case allowed_notification_bundles
-        case app_name_overrides
         case otp_keywords
         case otp_patterns
         case otp_excluded_numbers
@@ -373,17 +370,12 @@ public struct AgentConfig: Codable, Sendable {
         relay_url = try container.decode(String.self, forKey: .relay_url)
         pair_id = try container.decode(String.self, forKey: .pair_id)
         peer_pub = try container.decode(String.self, forKey: .peer_pub)
+        linux_pubs = try container.decodeIfPresent([String].self, forKey: .linux_pubs) ?? []
         ignored_apps = try container.decodeIfPresent([String].self, forKey: .ignored_apps) ?? Self.defaultIgnoredApps
         max_clip_bytes = try container.decodeIfPresent(Int.self, forKey: .max_clip_bytes) ?? ProtocolConst.maxClipboardBytes
         enable_clipboard = try container.decodeIfPresent(Bool.self, forKey: .enable_clipboard) ?? true
         enable_sms = try container.decodeIfPresent(Bool.self, forKey: .enable_sms) ?? true
         enable_calls = try container.decodeIfPresent(Bool.self, forKey: .enable_calls) ?? true
-        enable_notifications = try container.decodeIfPresent(Bool.self, forKey: .enable_notifications) ?? true
-        only_iphone_notifications = try container.decodeIfPresent(Bool.self, forKey: .only_iphone_notifications) ?? true
-        blocked_notification_bundles = try container.decodeIfPresent([String].self, forKey: .blocked_notification_bundles)
-            ?? Self.defaultBlockedNotificationBundles
-        allowed_notification_bundles = try container.decodeIfPresent([String].self, forKey: .allowed_notification_bundles)
-        app_name_overrides = try container.decodeIfPresent([String: String].self, forKey: .app_name_overrides) ?? [:]
         otp_keywords = try container.decodeIfPresent([String].self, forKey: .otp_keywords)
         otp_patterns = try container.decodeIfPresent([String].self, forKey: .otp_patterns) ?? []
         otp_excluded_numbers = try container.decodeIfPresent([String].self, forKey: .otp_excluded_numbers) ?? []
@@ -394,18 +386,77 @@ public struct AgentConfig: Codable, Sendable {
         try container.encode(relay_url, forKey: .relay_url)
         try container.encode(pair_id, forKey: .pair_id)
         try container.encode(peer_pub, forKey: .peer_pub)
+        try container.encode(linux_pubs, forKey: .linux_pubs)
         try container.encode(ignored_apps, forKey: .ignored_apps)
         try container.encode(max_clip_bytes, forKey: .max_clip_bytes)
         try container.encode(enable_clipboard, forKey: .enable_clipboard)
         try container.encode(enable_sms, forKey: .enable_sms)
         try container.encode(enable_calls, forKey: .enable_calls)
-        try container.encode(enable_notifications, forKey: .enable_notifications)
-        try container.encode(only_iphone_notifications, forKey: .only_iphone_notifications)
-        try container.encode(blocked_notification_bundles, forKey: .blocked_notification_bundles)
-        try container.encodeIfPresent(allowed_notification_bundles, forKey: .allowed_notification_bundles)
-        try container.encode(app_name_overrides, forKey: .app_name_overrides)
         try container.encodeIfPresent(otp_keywords, forKey: .otp_keywords)
         try container.encode(otp_patterns, forKey: .otp_patterns)
         try container.encode(otp_excluded_numbers, forKey: .otp_excluded_numbers)
+    }
+
+    public func sharedSettings() -> SharedSettings {
+        SharedSettings(
+            enable_clipboard: enable_clipboard,
+            enable_sms: enable_sms,
+            enable_calls: enable_calls,
+            max_clip_bytes: max_clip_bytes,
+            otp_keywords: otp_keywords,
+            otp_patterns: otp_patterns,
+            otp_excluded_numbers: otp_excluded_numbers
+        )
+    }
+
+    /// 写回共享设置。配对地址和密码管理器忽略列表保持不动。空的关键词数组视为没配置。
+    public func applying(_ shared: SharedSettings) -> AgentConfig {
+        var next = self
+        next.enable_clipboard = shared.enable_clipboard
+        next.enable_sms = shared.enable_sms
+        next.enable_calls = shared.enable_calls
+        next.max_clip_bytes = shared.max_clip_bytes
+        let keywords = shared.otp_keywords ?? []
+        next.otp_keywords = keywords.isEmpty ? nil : keywords
+        next.otp_patterns = shared.otp_patterns
+        next.otp_excluded_numbers = shared.otp_excluded_numbers
+        return next
+    }
+
+    public func pinnedLinuxKeys() -> [String] {
+        var keys = [peer_pub]
+        for key in linux_pubs where !keys.contains(key) {
+            keys.append(key)
+        }
+        return keys
+    }
+
+    /// 配对串的对端必须是 Linux。Mac 自己发出的配对串不能写回本机。
+    public static func isLinuxPairingRole(_ role: String) -> Bool {
+        role == ProtocolConst.roleLinux
+    }
+
+    /// 同一 `relay_url` 与 `pair_id` 下把新 Linux 公钥追加进 `linux_pubs`，并保留已有设置。
+    /// 中继或 `pair_id` 不同，或还没有配置时，用这把公钥新建配置。
+    /// 返回的指纹按本次 `peerPub` 计算，不用已经钉住的第一台公钥。
+    public static func mergingLinuxPeer(
+        existing: AgentConfig?,
+        relayURL: String,
+        pairID: String,
+        peerPub: String,
+        localPublicKey: Data
+    ) throws -> (config: AgentConfig, fingerprint: String) {
+        let peer = try IdentityKeyPair.parsePublicKey(base64: peerPub)
+        let fingerprint = IdentityKeyPair.pairFingerprint(pubA: localPublicKey, pubB: peer.rawRepresentation)
+        if var current = existing, current.relay_url == relayURL, current.pair_id == pairID {
+            if current.peer_pub != peerPub && !current.linux_pubs.contains(peerPub) {
+                current.linux_pubs.append(peerPub)
+            }
+            return (current, fingerprint)
+        }
+        return (
+            AgentConfig(relay_url: relayURL, pair_id: pairID, peer_pub: peerPub),
+            fingerprint
+        )
     }
 }
