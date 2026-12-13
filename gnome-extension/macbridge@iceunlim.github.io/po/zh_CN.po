@@ -64,6 +64,12 @@ msgstr "等待 Mac"
 msgid "gnome.reconnecting"
 msgstr "正在连接"
 
+msgid "gnome.route_lan"
+msgstr "通道：局域网直连"
+
+msgid "gnome.route_relay"
+msgstr "通道：中继转发"
+
 msgid "gnome.prefs.title"
 msgstr "设置"
 
@@ -174,3 +180,30 @@ msgstr "已更新到 v%s，守护进程正在重启；顶栏扩展需重新登�
 
 msgid "gnome.prefs.update_failed"
 msgstr "更新失败：%s"
+
+msgid "gnome.history"
+msgstr "剪贴板历史"
+
+msgid "gnome.history_loading"
+msgstr "加载中…"
+
+msgid "gnome.history_empty"
+msgstr "没有历史记录"
+
+msgid "gnome.history_clear"
+msgstr "清空历史"
+
+msgid "gnome.history_offline"
+msgstr "Mac 未连接"
+
+msgid "gnome.history_timeout"
+msgstr "暂时没有响应"
+
+msgid "gnome.history_failed"
+msgstr "暂时无法读取历史"
+
+msgid "gnome.history_pin"
+msgstr "固定"
+
+msgid "gnome.history_delete"
+msgstr "删除"

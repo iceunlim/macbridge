@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -352,5 +353,96 @@ func TestRelayLinuxAllowlistIsAPublicKeyArray(t *testing.T) {
 	got := cfg.Pairs["home"].Linux
 	if len(got) != 2 || got[0] != "one" || got[1] != "two" {
 		t.Fatalf("linux keys = %#v", got)
+	}
+}
+
+func TestRelayForwardsBinaryFrameAndRewritesLinuxDeviceID(t *testing.T) {
+	macID, err := protocol.GenerateIdentityKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	linuxID, err := protocol.GenerateIdentityKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(Config{
+		Pairs: map[string]PairAllowlist{
+			"home": {MacPubB64: macID.PublicBase64(), Linux: []string{linuxID.PublicBase64()}},
+		},
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	macConn, _ := dialAndAuth(t, wsURL, "home", macID)
+	defer macConn.CloseNow()
+	linuxConn, _ := dialAndAuth(t, wsURL, "home", linuxID)
+	defer linuxConn.CloseNow()
+
+	ciphertext := bytes.Repeat([]byte{0xab}, 24)
+	frame, err := protocol.EncodeBinaryFrame(protocol.BinaryRouteHeader{
+		DeviceID:  "spoofed",
+		SessionID: "sess-bin",
+		Dir:       protocol.DirLinuxToMac,
+		Seq:       7,
+	}, ciphertext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := linuxConn.Write(ctx, websocket.MessageBinary, frame); err != nil {
+		t.Fatal(err)
+	}
+	gotHeader, gotCT := readBinaryFrame(t, ctx, macConn)
+	if gotHeader.DeviceID != linuxID.DeviceID() {
+		t.Fatalf("device_id = %q, want authenticated %s", gotHeader.DeviceID, linuxID.DeviceID())
+	}
+	if gotHeader.SessionID != "sess-bin" || gotHeader.Seq != 7 || gotHeader.Dir != protocol.DirLinuxToMac {
+		t.Fatalf("header = %+v", gotHeader)
+	}
+	if !bytes.Equal(gotCT, ciphertext) {
+		t.Fatal("relay changed ciphertext bytes")
+	}
+
+	back, err := protocol.EncodeBinaryFrame(protocol.BinaryRouteHeader{
+		To:        linuxID.DeviceID(),
+		SessionID: "sess-bin",
+		Dir:       protocol.DirMacToLinux,
+		Seq:       3,
+	}, ciphertext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := macConn.Write(ctx, websocket.MessageBinary, back); err != nil {
+		t.Fatal(err)
+	}
+	backHeader, backCT := readBinaryFrame(t, ctx, linuxConn)
+	if backHeader.To != linuxID.DeviceID() || backHeader.Seq != 3 {
+		t.Fatalf("mac frame header = %+v", backHeader)
+	}
+	if !bytes.Equal(backCT, ciphertext) {
+		t.Fatal("relay changed mac ciphertext")
+	}
+}
+
+func readBinaryFrame(t *testing.T, ctx context.Context, conn *websocket.Conn) (protocol.BinaryRouteHeader, []byte) {
+	t.Helper()
+	for {
+		kind, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("read frame: %v", err)
+		}
+		if kind != websocket.MessageBinary {
+			continue
+		}
+		header, ciphertext, err := protocol.DecodeBinaryFrame(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return header, ciphertext
 	}
 }

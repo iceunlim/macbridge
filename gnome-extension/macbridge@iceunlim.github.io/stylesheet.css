@@ -11,3 +11,18 @@
 .macbridge-dim {
   opacity: 0.48;
 }
+
+.macbridge-history-menu {
+  max-width: 272px;
+}
+
+.macbridge-history-label {
+  max-width: 168px;
+}
+
+.macbridge-history-btn {
+  padding: 0 1px;
+  margin-left: 2px;
+  min-width: 16px;
+  min-height: 16px;
+}

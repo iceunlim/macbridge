@@ -9,6 +9,8 @@
 "module.line" = "%@: %@";
 
 "status.connected" = "Connected";
+"status.route_lan" = "Route: LAN direct";
+"status.route_relay" = "Route: Relay";
 "status.connecting_short" = "Connecting";
 "status.waiting_short" = "Waiting for Linux";
 "status.handshake_short" = "Handshaking";
@@ -19,6 +21,7 @@
 "menu.sync_sms" = "Sync SMS";
 "menu.sync_calls" = "Sync Calls";
 "menu.sync_focus" = "Sync Do Not Disturb";
+"menu.history" = "Clipboard History…";
 "tip.clipboard" = "On: sync the clipboard both ways between this Mac and connected Linux devices. Off: clipboard sync stops for every Linux.";
 "tip.sms" = "On: forward SMS received on this Mac to Linux. Off: no Linux receives SMS.";
 "tip.calls" = "On: forward calls received on this Mac to Linux. Off: no Linux receives calls.";
@@ -52,6 +55,11 @@
 "settings.test" = "Test";
 "settings.relay_invalid" = "Use ws:// or wss:// and end the path with /ws";
 "settings.clip_limit" = "Clipboard limit (MiB)";
+"settings.clip_kinds" = "Types";
+"settings.clip_text" = "Plain text";
+"settings.clip_rtf" = "Rich text";
+"settings.clip_image" = "Images";
+"settings.clip_files" = "Files";
 "settings.otp_patterns" = "OTP patterns";
 "settings.otp_keywords" = "Extra keywords";
 "settings.otp_excluded" = "Excluded numbers";
@@ -63,6 +71,28 @@
 "settings.group_general" = "General";
 "settings.group_otp" = "OTP";
 "settings.group_clipboard" = "Clipboard";
+"settings.lan_direct" = "LAN direct";
+"settings.lan_clip_limit" = "LAN clipboard limit (MiB)";
+"settings.mark_transient" = "Skip third-party clipboard history";
+"settings.mark_transient_help" = "When on, large clipboard items are marked transient so history apps do not pull them automatically. When off, those apps may read them immediately and add delay.";
+"settings.history_section" = "Clipboard History";
+"settings.history_enabled" = "Enable Clipboard History";
+"settings.history_help" = "History is stored on this Mac so Mac and Linux can browse and paste recent entries again. Ignored apps, including password managers, are not recorded.";
+"settings.history_max_items" = "Maximum items";
+"settings.history_max_mb" = "History cache limit (MiB)";
+"settings.history_clear" = "Clear History";
+"settings.history_cleared" = "Cleared";
+"history.title" = "Clipboard History";
+"history.search" = "Search";
+"history.pin" = "Pin";
+"history.unpin" = "Unpin";
+"history.delete" = "Delete";
+"history.clear" = "Clear History";
+"history.empty" = "No history";
+"history.kind.text" = "Text";
+"history.kind.rtf" = "Rich text";
+"history.kind.image" = "Image";
+"history.kind.files" = "Files";
 "settings.group_updates" = "Updates";
 "update.current_version" = "Current version";
 "update.auto_check" = "Check for updates automatically";

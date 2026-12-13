@@ -52,6 +52,13 @@ func (c ClientConfig) FocusSyncEnabled() bool {
 	return c.SyncFocus == nil || *c.SyncFocus
 }
 
+// wireMessage 是发往中继的一条 WebSocket 帧。控制消息是 JSON，业务载荷是二进制帧。
+type wireMessage struct {
+	isBinary bool
+	env      protocol.Envelope
+	raw      []byte
+}
+
 // BridgeClient 管理 Fedora 端到公网 Relay 的 WSS 连接与端到端加密会话。
 type BridgeClient struct {
 	cfg      ClientConfig
@@ -59,12 +66,12 @@ type BridgeClient struct {
 	peerPub  ed25519.PublicKey
 	logger   *slog.Logger
 
-	onPayload      func(*protocol.Payload)
+	onPayload      func(*protocol.Payload, []byte)
 	onStatusChange func(connected, peerOnline bool)
 
 	mu         sync.Mutex
 	conn       *websocket.Conn
-	sendCh     chan protocol.Envelope
+	sendCh     chan wireMessage
 	cipher     *protocol.SessionCipher
 	connected  bool
 	peerOnline bool
@@ -74,7 +81,7 @@ func NewBridgeClient(
 	cfg ClientConfig,
 	identity *protocol.IdentityKeyPair,
 	logger *slog.Logger,
-	onPayload func(*protocol.Payload),
+	onPayload func(*protocol.Payload, []byte),
 	onStatusChange func(connected, peerOnline bool),
 ) (*BridgeClient, error) {
 	if logger == nil {
@@ -144,7 +151,7 @@ func (c *BridgeClient) runOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("dial relay: %w", err)
 	}
-	conn.SetReadLimit(protocol.MaxEnvelopeBytes)
+	conn.SetReadLimit(protocol.MaxWSMessageBytes)
 	defer conn.CloseNow()
 
 	peerOnline, err := c.authenticate(ctx, conn)
@@ -152,7 +159,7 @@ func (c *BridgeClient) runOnce(ctx context.Context) error {
 		return fmt.Errorf("relay auth: %w", err)
 	}
 
-	sendCh := make(chan protocol.Envelope, 64)
+	sendCh := make(chan wireMessage, 64)
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer connCancel()
 
@@ -225,28 +232,37 @@ func (c *BridgeClient) authenticate(ctx context.Context, conn *websocket.Conn) (
 
 func (c *BridgeClient) readLoop(ctx context.Context, conn *websocket.Conn) error {
 	for {
-		var env protocol.Envelope
-		if err := wsjson.Read(ctx, conn, &env); err != nil {
+		kind, data, err := conn.Read(ctx)
+		if err != nil {
 			return err
 		}
-		switch env.Op {
-		case protocol.OpPeerStatus:
-			online := env.PeerOnline != nil && *env.PeerOnline
-			if !online {
-				c.mu.Lock()
-				c.cipher = nil
-				c.mu.Unlock()
+		switch kind {
+		case websocket.MessageText:
+			var env protocol.Envelope
+			if err := json.Unmarshal(data, &env); err != nil {
+				continue
 			}
-			c.setStatus(true, online)
-			c.logger.Info("peer status changed", "peer_online", online)
+			switch env.Op {
+			case protocol.OpPeerStatus:
+				online := env.PeerOnline != nil && *env.PeerOnline
+				if !online {
+					c.mu.Lock()
+					c.cipher = nil
+					c.mu.Unlock()
+				}
+				c.setStatus(true, online)
+				c.logger.Info("peer status changed", "peer_online", online)
 
-		case protocol.OpE2EEHello:
-			if err := c.handleE2EEHello(env); err != nil {
-				c.logger.Warn("rejected invalid e2ee_hello", "err", err)
+			case protocol.OpE2EEHello:
+				if err := c.handleE2EEHello(env); err != nil {
+					c.logger.Warn("rejected invalid e2ee_hello", "err", err)
+				}
+
+			case protocol.OpRelayData:
+				c.handleRelayData(env)
 			}
-
-		case protocol.OpRelayData:
-			c.handleRelayData(env)
+		case websocket.MessageBinary:
+			c.handleBinaryFrame(data)
 		}
 	}
 }
@@ -295,7 +311,7 @@ func (c *BridgeClient) handleE2EEHello(env protocol.Envelope) error {
 		return errors.New("connection closed")
 	}
 	select {
-	case sendCh <- ack:
+	case sendCh <- wireMessage{env: ack}:
 		c.logger.Info("E2EE session established", "session_id", env.SessionID)
 		return nil
 	default:
@@ -323,13 +339,36 @@ func (c *BridgeClient) handleRelayData(env protocol.Envelope) {
 		return
 	}
 	if c.onPayload != nil {
-		c.onPayload(payload)
+		c.onPayload(payload, nil)
 	}
 }
 
-// SendPayload 将业务载荷端到端加密后发送给 Mac。
-func (c *BridgeClient) SendPayload(p *protocol.Payload) error {
-	raw, err := protocol.EncodePayload(p)
+func (c *BridgeClient) handleBinaryFrame(frame []byte) {
+	c.mu.Lock()
+	cipher := c.cipher
+	c.mu.Unlock()
+	if cipher == nil {
+		c.logger.Warn("received binary frame before E2EE session ready, dropping")
+		return
+	}
+	plain, err := cipher.OpenBinary(frame)
+	if err != nil {
+		c.logger.Warn("failed to decrypt binary frame", "err", err)
+		return
+	}
+	payload, body, err := protocol.DecodeInner(plain)
+	if err != nil {
+		c.logger.Warn("invalid binary payload", "err", err)
+		return
+	}
+	if c.onPayload != nil {
+		c.onPayload(payload, body)
+	}
+}
+
+// SendPayload 把业务载荷打成二进制帧发给 Mac。body 只用于带原文的剪贴板，其它类型传 nil。
+func (c *BridgeClient) SendPayload(p *protocol.Payload, body []byte) error {
+	raw, err := protocol.EncodeInner(p, body)
 	if err != nil {
 		return err
 	}
@@ -342,20 +381,19 @@ func (c *BridgeClient) SendPayload(p *protocol.Payload) error {
 	if cipher == nil || sendCh == nil {
 		return errors.New("E2EE session not established")
 	}
-	env, err := cipher.Seal(raw)
+	frame, err := cipher.SealBinary(raw, "", c.identity.DeviceID())
 	if err != nil {
 		return err
 	}
-	env.DeviceID = c.identity.DeviceID()
 	select {
-	case sendCh <- env:
+	case sendCh <- wireMessage{isBinary: true, raw: frame}:
 		return nil
 	default:
 		return errors.New("outbound send queue full")
 	}
 }
 
-func (c *BridgeClient) writeLoop(ctx context.Context, conn *websocket.Conn, sendCh <-chan protocol.Envelope, cancel context.CancelFunc) {
+func (c *BridgeClient) writeLoop(ctx context.Context, conn *websocket.Conn, sendCh <-chan wireMessage, cancel context.CancelFunc) {
 	ticker := time.NewTicker(25 * time.Second)
 	defer ticker.Stop()
 
@@ -363,11 +401,17 @@ func (c *BridgeClient) writeLoop(ctx context.Context, conn *websocket.Conn, send
 		select {
 		case <-ctx.Done():
 			return
-		case env := <-sendCh:
+		case msg := <-sendCh:
 			wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
-			raw, err := json.Marshal(env)
-			if err == nil {
-				err = conn.Write(wctx, websocket.MessageText, raw)
+			var err error
+			if msg.isBinary {
+				err = conn.Write(wctx, websocket.MessageBinary, msg.raw)
+			} else {
+				var raw []byte
+				raw, err = json.Marshal(msg.env)
+				if err == nil {
+					err = conn.Write(wctx, websocket.MessageText, raw)
+				}
 			}
 			wcancel()
 			if err != nil {

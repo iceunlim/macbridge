@@ -30,6 +30,51 @@ func (h *SettingsHub) Current() (protocol.SharedSettings, bool) {
 	return h.current, h.have
 }
 
+// ClipKinds 返回四类剪贴板是否允许同步。还没收到 Mac 配置时全部允许。
+func (h *SettingsHub) ClipKinds() ClipKinds {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.have {
+		return ClipKinds{Text: true, RTF: true, Image: true, Files: true}
+	}
+	return ClipKinds{
+		Text:  h.current.ClipTextEnabled(),
+		RTF:   h.current.ClipRTFEnabled(),
+		Image: h.current.ClipImageEnabled(),
+		Files: h.current.ClipFilesEnabled(),
+	}
+}
+
+// LANDirectEnabled 报告 Mac 是否允许局域网直连。还没收到配置时默认允许。
+func (h *SettingsHub) LANDirectEnabled() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.have {
+		return true
+	}
+	return h.current.LANDirectEnabledValue()
+}
+
+// LANMaxClipBytes 返回局域网单条上限。还没收到配置或值非正数时用协议默认。
+func (h *SettingsHub) LANMaxClipBytes() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.have {
+		return protocol.DefaultLANMaxClipBytes
+	}
+	return h.current.LANClipLimit()
+}
+
+// MarkTransient 报告大块剪贴板是否应标记为临时内容。还没收到配置时默认标记。
+func (h *SettingsHub) MarkTransient() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.have {
+		return true
+	}
+	return h.current.MarkTransientEnabled()
+}
+
 // MasterAllows 返回 Mac 主端当前允许的四项同步能力。尚未收到 Mac 状态时默认允许。
 func (h *SettingsHub) MasterAllows() (clipboard, sms, calls, focus bool) {
 	h.mu.Lock()

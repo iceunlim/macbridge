@@ -7,7 +7,10 @@ final class CaptureModules: @unchecked Sendable {
     let contacts: ContactResolver
     private let config: AgentConfig
     private let deviceID: String
-    private let send: @Sendable (Payload) -> Void
+    private let send: @Sendable (Payload, Data) -> Void
+    private let hasOnlinePeer: @Sendable () -> Bool
+    private let byteLimit: @Sendable () -> Int
+    private let onLocalClipboard: @Sendable (ClipboardContent) -> Void
     private let onHealth: @Sendable (_ module: L10n.Module, _ health: ModuleHealth) -> Void
 
     private let lock = NSLock()
@@ -20,13 +23,19 @@ final class CaptureModules: @unchecked Sendable {
         config: AgentConfig,
         deviceID: String,
         contacts: ContactResolver,
-        send: @escaping @Sendable (Payload) -> Void,
+        send: @escaping @Sendable (Payload, Data) -> Void,
+        hasOnlinePeer: @escaping @Sendable () -> Bool = { true },
+        byteLimit: @escaping @Sendable () -> Int = { ProtocolConst.maxClipboardBytes },
+        onLocalClipboard: @escaping @Sendable (ClipboardContent) -> Void = { _ in },
         onHealth: @escaping @Sendable (_ module: L10n.Module, _ health: ModuleHealth) -> Void
     ) {
         self.config = config
         self.deviceID = deviceID
         self.contacts = contacts
         self.send = send
+        self.hasOnlinePeer = hasOnlinePeer
+        self.byteLimit = byteLimit
+        self.onLocalClipboard = onLocalClipboard
         self.onHealth = onHealth
     }
 
@@ -40,19 +49,17 @@ final class CaptureModules: @unchecked Sendable {
         lock.unlock()
 
         if config.enable_clipboard {
-            let origin = deviceID
-            clipboard = ClipboardWatcher(ignoredBundleIDs: config.ignored_apps, maxBytes: config.max_clip_bytes) { [weak self] content in
-                guard let self else { return }
-                let sync = ClipboardSync(
-                    origin_device_id: origin,
-                    mime: content.mime,
-                    sha256: content.sha256,
-                    text: content.text,
-                    data_b64: content.text == nil ? content.rawBytes.base64EncodedString() : nil,
-                    source_app: content.sourceApp
-                )
-                self.forward(Payload(type: ProtocolConst.msgTypeClipboard, clipboard: sync))
-            }
+            clipboard = ClipboardWatcher(
+                ignoredBundleIDs: config.ignored_apps,
+                maxBytes: config.max_clip_bytes,
+                byteLimit: byteLimit,
+                clipText: config.clip_text,
+                clipRTF: config.clip_rtf,
+                clipImage: config.clip_image,
+                clipFiles: config.clip_files,
+                hasOnlinePeer: hasOnlinePeer,
+                onLocalChange: onLocalClipboard
+            )
         }
 
         if config.enable_sms {
@@ -62,7 +69,7 @@ final class CaptureModules: @unchecked Sendable {
                 otpPatterns: config.otp_patterns,
                 otpExcludedNumbers: config.otp_excluded_numbers,
                 onSMS: { [weak self] sms in
-                    self?.forward(Payload(type: ProtocolConst.msgTypeSMS, sms: sms))
+                    self?.forward(Payload(type: ProtocolConst.msgTypeSMS, sms: sms), body: Data())
                 },
                 onHealthChange: { [weak self] health in
                     self?.onHealth(.sms, health)
@@ -73,7 +80,7 @@ final class CaptureModules: @unchecked Sendable {
         if config.enable_calls {
             notifications = NotificationsWatcher(
                 onCall: { [weak self] event in
-                    self?.forward(Payload(type: ProtocolConst.msgTypeCall, call: event))
+                    self?.forward(Payload(type: ProtocolConst.msgTypeCall, call: event), body: Data())
                 },
                 onHealthChange: { [weak self] health in
                     self?.onHealth(.calls, health)
@@ -96,13 +103,47 @@ final class CaptureModules: @unchecked Sendable {
     }
 
     @discardableResult
-    func applyRemoteClipboard(mime: String, text: String?, rawBytes: Data) -> Bool {
+    func applyRemoteClipboard(
+        mime: String,
+        text: String?,
+        textFallback: String?,
+        rawBytes: Data,
+        sha256: String
+    ) -> Bool {
         guard config.enable_clipboard else { return false }
-        return clipboard?.applyRemote(mime: mime, text: text, rawBytes: rawBytes) ?? false
+        return clipboard?.applyRemote(
+            mime: mime,
+            text: text,
+            textFallback: textFallback,
+            rawBytes: rawBytes,
+            sha256: sha256
+        ) ?? false
     }
 
-    private func forward(_ payload: Payload) {
-        send(payload)
+    var hasClipboard: Bool { clipboard != nil }
+
+    @discardableResult
+    func installHistory(mime: String, text: String?, textFallback: String?, rawBytes: Data, sha256: String) -> Bool {
+        clipboard?.installLocal(mime: mime, text: text, textFallback: textFallback, rawBytes: rawBytes, sha256: sha256) ?? false
+    }
+
+    @discardableResult
+    func applyRemoteOffer(
+        _ offer: ClipOffer,
+        markTransient: Bool,
+        pull: @escaping @Sendable (String) -> Result<Data, Error>,
+        onPulled: (@Sendable (ClipOffer, Data) -> Void)? = nil
+    ) -> Bool {
+        guard config.enable_clipboard else { return false }
+        return clipboard?.applyRemoteOffer(offer, markTransient: markTransient, pull: pull, onPulled: onPulled) ?? false
+    }
+
+    func clearSentClipboardHash() {
+        clipboard?.clearLastSentHash()
+    }
+
+    private func forward(_ payload: Payload, body: Data) {
+        send(payload, body)
     }
 }
 
@@ -161,16 +202,30 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var identity: IdentityKeyPair!
     private var config: AgentConfig?
     private var relayClient: RelayClient?
+    private var lanServer: LANServer?
+    private let router = SessionRouter()
+    private var clipExchange: ClipExchange?
+    private let lanPeerIDs = IDSet()
+    private let relayPeerIDs = IDSet()
+    private let pullLimit = IntBox(ProtocolConst.defaultLANMaxClipBytes)
+    private var latestEndpoints: LANEndpoints?
+    private var localOffer: ClipOffer?
+    private var remoteOffer: ClipOffer?
     private var modules: CaptureModules?
     private var focusWatcher: FocusWatcher?
     private var focusSessionReady = false
     private var lastSentFocus: Bool?
     private var lastClipboard: Payload?
+    private var lastClipboardBody = Data()
+    private let peerOnline = OnlineFlag()
     private var settingsWindow: SettingsWindow?
+    private var historyWindow: HistoryWindow?
+    private var historyStore: ClipboardHistoryStore?
 
     private var statusItem: NSStatusItem!
     private var connStatusMenuItem: NSMenuItem!
     private var clipboardItem: NSMenuItem!
+    private var historyItem: NSMenuItem!
     private var smsItem: NSMenuItem!
     private var callsItem: NSMenuItem!
     private var focusMenuItem: NSMenuItem!
@@ -206,6 +261,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         focusWatcher?.stop()
         modules?.stop()
+        lanServer?.stop()
         relayClient?.stop()
     }
 
@@ -253,6 +309,9 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         focusMenuItem = actionItem(L10n.text("menu.sync_focus"), #selector(toggleFocusEnabled))
         focusMenuItem.toolTip = L10n.text("tip.focus")
         menu.addItem(focusMenuItem)
+        historyItem = actionItem(L10n.text("menu.history"), #selector(openHistory))
+        historyItem.isHidden = true
+        menu.addItem(historyItem)
 
         menu.addItem(.separator())
         menu.addItem(actionItem(L10n.text("menu.rules"), #selector(openSettings)))
@@ -292,19 +351,30 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let cfg = config, let id = identity else { return }
         relayClient?.stop()
         relayClient = nil
+        ensureClipExchange()
         do {
+            let exchange = clipExchange
             let client = try RelayClient(
                 config: cfg,
                 identity: id,
-                onPayload: { [weak self] payload in
+                onPayload: { [weak self] payload, body, deviceID in
+                    if payload.type == ProtocolConst.msgTypeClipOffer, let offer = payload.clip_offer {
+                        exchange?.rememberRemote(offer, from: deviceID)
+                    }
+                    if exchange?.ingest(payload: payload, body: body, from: deviceID) == true {
+                        return
+                    }
                     Task { @MainActor in
-                        self?.applyInbound(payload, localDeviceID: id.deviceID)
+                        self?.applyInbound(payload, body: body, from: deviceID, localDeviceID: id.deviceID)
                     }
                 },
                 onStatusChange: { [weak self] st in
                     Task { @MainActor in
                         guard let self else { return }
+                        self.peerOnline.set(st.peerOnline)
                         self.currentStatus = st
+                        self.relayPeerIDs.set(self.relayClient?.sessionDeviceIDs() ?? [])
+                        self.refreshPullLimit()
                         if !st.e2eeReady {
                             self.focusSessionReady = false
                             self.lastSentFocus = nil
@@ -316,16 +386,20 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     Task { @MainActor in
                         guard let self else { return }
                         self.focusSessionReady = true
+                        self.relayPeerIDs.set(self.relayClient?.sessionDeviceIDs() ?? [])
+                        self.bindRouter()
                         if self.config?.enable_focus == true {
                             self.publishFocus(force: true, onlyDeviceID: deviceID)
                         } else {
                             // 主开关已关闭时补发 false，释放该 Linux 可能残留的勿扰锁存。
-                            self.relayClient?.sendPayload(Payload(
+                            self.router.deliver(payload: Payload(
                                 type: ProtocolConst.msgTypeDoNotDisturb,
                                 dnd: DoNotDisturbState(enabled: false)
                             ), onlyDeviceID: deviceID)
                         }
                         self.publishRules(onlyDeviceID: deviceID)
+                        self.sendEndpoints(to: deviceID)
+                        self.modules?.clearSentClipboardHash()
                         if self.config?.enable_clipboard == true {
                             self.replayClipboard(to: deviceID)
                         }
@@ -333,8 +407,10 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             )
             relayClient = client
+            bindRouter()
             connectionHold = .followRelay
             client.start()
+            startLAN()
         } catch {
             connectionHold = .configError(error.localizedDescription)
         }
@@ -355,7 +431,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let plan = FocusPublish.plan(force: force, unicast: onlyDeviceID != nil, lastSent: lastSentFocus, value: value)
         guard plan.send else { return }
         lastSentFocus = plan.lastSent
-        relayClient?.sendPayload(Payload(
+        router.deliver(payload: Payload(
             type: ProtocolConst.msgTypeDoNotDisturb,
             dnd: DoNotDisturbState(enabled: value)
         ), onlyDeviceID: onlyDeviceID)
@@ -364,7 +440,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 把 Mac 上保存的规则发给 Linux。Linux 不能把这份记录再写回来。
     private func publishRules(onlyDeviceID: String? = nil) {
         guard focusSessionReady, let cfg = config else { return }
-        relayClient?.sendPayload(Payload(
+        router.deliver(payload: Payload(
             type: ProtocolConst.msgTypeRulesState,
             settings: cfg.sharedSettings()
         ), onlyDeviceID: onlyDeviceID)
@@ -381,6 +457,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         reloadCapture()
+        refreshPullLimit()
+        syncLANServer()
         if pushRules {
             publishRules()
         }
@@ -393,10 +471,21 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             config: cfg,
             deviceID: id.deviceID,
             contacts: contacts,
-            send: { [weak self] payload in
+            send: { [weak self] payload, body in
                 Task { @MainActor in
-                    self?.rememberClipboard(payload)
-                    self?.relayClient?.sendPayload(payload)
+                    self?.router.deliver(payload: payload, body: body)
+                }
+            },
+            hasOnlinePeer: { [flag = peerOnline] in
+                flag.get()
+            },
+            byteLimit: { [lanPeerIDs, relayCap = cfg.max_clip_bytes, lanCap = cfg.lanClipLimit()] in
+                if lanPeerIDs.get().isEmpty { return relayCap }
+                return max(relayCap, lanCap)
+            },
+            onLocalClipboard: { [weak self] content in
+                Task { @MainActor in
+                    self?.publishLocalClipboard(content)
                 }
             },
             onHealth: { [weak self] module, health in
@@ -415,6 +504,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsWindow?.window?.close()
         let window = SettingsWindow(config: cfg, updater: updater, diskAccess: { [weak self] in
             self?.currentDiskAccess() ?? .checking
+        }, onClearHistory: { [weak self] in
+            self?.clearHistoryNow() ?? false
         }) { [weak self] updated in
             self?.commitSettings(updated, pushRules: true)
         }
@@ -422,7 +513,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.show()
     }
 
-    private func applyInbound(_ payload: Payload, localDeviceID: String) {
+    private func applyInbound(_ payload: Payload, body: Data, from deviceID: String, localDeviceID: String) {
         if payload.type == ProtocolConst.msgTypeRulesGet {
             publishRules()
             return
@@ -433,37 +524,336 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cfg.otp_keywords = keywords.isEmpty ? nil : keywords
             cfg.otp_patterns = settings.otp_patterns
             cfg.otp_excluded_numbers = settings.otp_excluded_numbers
+            cfg.clip_text = settings.clip_text
+            cfg.clip_rtf = settings.clip_rtf
+            cfg.clip_image = settings.clip_image
+            cfg.clip_files = settings.clip_files
+            cfg.lan_direct_enabled = settings.lan_direct_enabled
+            cfg.lan_max_clip_bytes = settings.lan_max_clip_bytes > 0 ? settings.lan_max_clip_bytes : cfg.lan_max_clip_bytes
+            cfg.mark_transient = settings.mark_transient
+            cfg.history_enabled = settings.history_enabled
+            cfg.history_max_items = HistoryLimits.items(settings.history_max_items)
+            cfg.history_max_mb = HistoryLimits.megabytes(settings.history_max_mb)
             commitSettings(cfg, pushRules: true)
+            return
+        }
+        if payload.type == ProtocolConst.msgTypeHistoryList, let req = payload.history_list {
+            replyHistoryList(req, to: deviceID)
+            return
+        }
+        if payload.type == ProtocolConst.msgTypeHistoryAction, let action = payload.history_action {
+            performHistoryAction(action, requester: deviceID, localDeviceID: localDeviceID)
+            return
+        }
+        if payload.type == ProtocolConst.msgTypeClipOffer, let offer = payload.clip_offer {
+            guard offer.origin_device_id != localDeviceID, config?.enable_clipboard == true else { return }
+            remoteOffer = offer
+            localOffer = nil
+            lastClipboard = nil
+            lastClipboardBody = Data()
+            let mark = config?.mark_transient == true
+            let exchange = clipExchange
+            _ = modules?.applyRemoteOffer(offer, markTransient: mark, pull: { offerID in
+                exchange?.pull(offerID) ?? .failure(OfferPullError.failed("missing"))
+            }, onPulled: { [weak self] pulled, data in
+                Task { @MainActor in
+                    self?.recordPulledOffer(pulled, data: data)
+                }
+            })
+            router.deliver(payload: payload, body: Data(), exceptDeviceIDs: [deviceID])
             return
         }
         guard payload.type == ProtocolConst.msgTypeClipboard, let clip = payload.clipboard else { return }
         guard clip.origin_device_id != localDeviceID else { return }
         guard config?.enable_clipboard == true else { return }
-        let wrote: Bool
-        if clip.mime.hasPrefix("text/"), let txt = clip.text {
-            wrote = modules?.applyRemoteClipboard(mime: clip.mime, text: txt, rawBytes: Data(txt.utf8)) ?? false
-        } else if let b64 = clip.data_b64, let raw = Data(base64Encoded: b64) {
-            wrote = modules?.applyRemoteClipboard(mime: clip.mime, text: nil, rawBytes: raw) ?? false
+        let raw = clipboardBytes(clip, body: body)
+        guard !raw.isEmpty else { return }
+        let text: String?
+        if clip.mime == ProtocolConst.mimeClipboardHTML || clip.mime.hasPrefix("text/") {
+            text = clip.text ?? String(data: raw, encoding: .utf8)
         } else {
-            wrote = false
+            text = nil
         }
+        let wrote = modules?.applyRemoteClipboard(
+            mime: clip.mime,
+            text: text,
+            textFallback: clip.text_fallback,
+            rawBytes: raw,
+            sha256: clip.sha256
+        ) ?? false
         // 写进本机剪贴板后，把同一份转给其他 Linux。来源设备不收回，避免自己的复制再触发一次。
         if wrote {
-            rememberClipboard(payload)
-            relayClient?.sendPayload(payload, exceptDeviceID: clip.origin_device_id)
+            rememberClipboard(payload, body: raw)
+            remoteOffer = nil
+            localOffer = nil
+            recordHistory(
+                kind: clipKind(clip.mime),
+                mime: clip.mime,
+                sha256: clip.sha256,
+                body: raw,
+                textFallback: clip.text_fallback,
+                fileNames: clip.file_names,
+                origin: clip.origin_device_id
+            )
+            router.deliver(payload: payload, body: raw, exceptDeviceIDs: [clip.origin_device_id])
         }
     }
 
-    private func rememberClipboard(_ payload: Payload) {
+    private func clipboardBytes(_ clip: ClipboardSync, body: Data) -> Data {
+        if !body.isEmpty { return body }
+        if let text = clip.text, clip.mime.hasPrefix("text/") { return Data(text.utf8) }
+        if let b64 = clip.data_b64, let raw = Data(base64Encoded: b64) { return raw }
+        return Data()
+    }
+
+    private func rememberClipboard(_ payload: Payload, body: Data) {
         guard payload.type == ProtocolConst.msgTypeClipboard, payload.clipboard != nil else { return }
         lastClipboard = payload
+        lastClipboardBody = body
     }
 
     /// 后连上的 Linux 立刻拿到当前剪贴板、设置和勿扰，不必等下一次变化。
     private func replayClipboard(to deviceID: String) {
-        guard let localID = identity?.deviceID else { return }
-        guard let payload = ClipboardReplay.forDevice(lastClipboard, deviceID: deviceID, localDeviceID: localID) else { return }
-        relayClient?.sendPayload(payload, onlyDeviceID: deviceID)
+        guard let localID = identity?.deviceID, let cfg = config else { return }
+        let onLAN = lanServer?.hasSession(deviceID: deviceID) == true
+        let cap = onLAN ? cfg.lanClipLimit() : cfg.max_clip_bytes
+        if !lastClipboardBody.isEmpty, lastClipboard != nil {
+            switch ClipPlan.decide(size: lastClipboardBody.count, cap: cap) {
+            case .eager:
+                guard let payload = ClipboardReplay.forDevice(lastClipboard, deviceID: deviceID, localDeviceID: localID) else { return }
+                router.deliver(payload: payload, body: lastClipboardBody, onlyDeviceID: deviceID)
+            case .offer:
+                let offer = offerForReplay(to: deviceID, cap: cap, localID: localID)
+                if let offer {
+                    router.deliver(payload: Payload(type: ProtocolConst.msgTypeClipOffer, clip_offer: offer), onlyDeviceID: deviceID)
+                }
+            case .drop:
+                break
+            }
+            return
+        }
+        if let offer = remoteOffer, offer.expires_at > Int64(Date().timeIntervalSince1970), offer.size <= Int64(cap) {
+            router.deliver(payload: Payload(type: ProtocolConst.msgTypeClipOffer, clip_offer: offer), onlyDeviceID: deviceID)
+        }
+    }
+
+    private func ensureClipExchange() {
+        if clipExchange != nil { return }
+        let delivery = router
+        let limit = pullLimit
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("macbridge-offers", isDirectory: true)
+        clipExchange = ClipExchange(directory: dir, maxBytes: { limit.get() }) { payload, body, only in
+            delivery.deliver(payload: payload, body: body, onlyDeviceID: only)
+        }
+    }
+
+    private func bindRouter() {
+        let lan = lanServer
+        let relay = relayClient
+        router.bind(
+            lanDevices: { lan?.sessionDeviceIDs() ?? [] },
+            relayDevices: { relay?.sessionDeviceIDs() ?? [] },
+            sendLAN: { payload, body, id in
+                guard let lan else { return false }
+                return lan.sendPayload(payload, body: body, onlyDeviceID: id).contains(id)
+            },
+            sendRelay: { payload, body, id in
+                relay?.sendPayload(payload, body: body, onlyDeviceID: id) ?? false
+            }
+        )
+    }
+
+    private func refreshPullLimit() {
+        guard let cfg = config else { return }
+        let cap = lanPeerIDs.get().isEmpty ? cfg.max_clip_bytes : max(cfg.max_clip_bytes, cfg.lanClipLimit())
+        pullLimit.set(cap)
+    }
+
+    private func startLAN() {
+        guard let cfg = config, cfg.lan_direct_enabled, let id = identity else {
+            syncLANServer()
+            return
+        }
+        lanServer?.stop()
+        ensureClipExchange()
+        let exchange = clipExchange
+        do {
+            let server = try LANServer(
+                pairID: cfg.pair_id,
+                identity: id,
+                pinnedLinuxKeys: cfg.pinnedLinuxKeys(),
+                onPayload: { [weak self] payload, body, deviceID in
+                    if payload.type == ProtocolConst.msgTypeClipOffer, let offer = payload.clip_offer {
+                        exchange?.rememberRemote(offer, from: deviceID)
+                    }
+                    if exchange?.ingest(payload: payload, body: body, from: deviceID) == true {
+                        return
+                    }
+                    Task { @MainActor in
+                        self?.applyInbound(payload, body: body, from: deviceID, localDeviceID: id.deviceID)
+                    }
+                }
+            )
+            server.setEndpointsHandler { [weak self] endpoints in
+                Task { @MainActor in
+                    self?.latestEndpoints = endpoints
+                    self?.relayClient?.sendPayload(Payload(
+                        type: ProtocolConst.msgTypeLANEndpoints,
+                        lan_endpoints: endpoints
+                    ))
+                }
+            }
+            server.setSessionsHandler { [weak self] ids in
+                Task { @MainActor in
+                    self?.lanPeerIDs.set(ids)
+                    self?.refreshPullLimit()
+                    self?.refreshMenuStatus()
+                }
+            }
+            try server.start()
+            lanServer = server
+        } catch {
+            fputs("局域网监听失败: \(error)\n", stderr)
+        }
+        bindRouter()
+    }
+
+    private func syncLANServer() {
+        guard let cfg = config, cfg.lan_direct_enabled else {
+            lanServer?.stop()
+            lanServer = nil
+            lanPeerIDs.set([])
+            latestEndpoints = nil
+            bindRouter()
+            relayClient?.sendPayload(Payload(
+                type: ProtocolConst.msgTypeLANEndpoints,
+                lan_endpoints: LANEndpoints(port: 0, ips: [])
+            ))
+            refreshPullLimit()
+            return
+        }
+        if lanServer == nil {
+            startLAN()
+        }
+    }
+
+    private func sendEndpoints(to deviceID: String) {
+        guard config?.lan_direct_enabled == true, let endpoints = latestEndpoints, endpoints.port > 0 else { return }
+        relayClient?.sendPayload(Payload(
+            type: ProtocolConst.msgTypeLANEndpoints,
+            lan_endpoints: endpoints
+        ), onlyDeviceID: deviceID)
+    }
+
+    private func publishLocalClipboard(_ content: ClipboardContent) {
+        guard let cfg = config, let origin = identity?.deviceID else { return }
+        refreshPullLimit()
+        let sync = ClipboardSync(
+            origin_device_id: origin,
+            mime: content.mime,
+            sha256: content.sha256,
+            source_app: content.sourceApp,
+            text_fallback: content.textFallback,
+            file_names: content.fileNames
+        )
+        let payload = Payload(type: ProtocolConst.msgTypeClipboard, clipboard: sync)
+        rememberClipboard(payload, body: content.rawBytes)
+        recordHistory(
+            kind: clipKind(content.mime),
+            mime: content.mime,
+            sha256: content.sha256,
+            body: content.rawBytes,
+            textFallback: content.textFallback,
+            fileNames: content.fileNames,
+            origin: origin
+        )
+        remoteOffer = nil
+        var offerIDs: [String] = []
+        var eagerIDs: [String] = []
+        for peer in router.peers() {
+            let cap = peer.onLAN ? cfg.lanClipLimit() : cfg.max_clip_bytes
+            switch ClipPlan.decide(size: content.rawBytes.count, cap: cap) {
+            case .eager:
+                eagerIDs.append(peer.deviceID)
+            case .offer:
+                offerIDs.append(peer.deviceID)
+            case .drop:
+                break
+            }
+        }
+        for id in eagerIDs {
+            router.deliver(payload: payload, body: content.rawBytes, onlyDeviceID: id)
+        }
+        guard !offerIDs.isEmpty else {
+            localOffer = nil
+            return
+        }
+        let offer = makeOffer(content: content, origin: origin, transient: cfg.mark_transient)
+        try? clipExchange?.store.put(offer: offer, body: content.rawBytes)
+        localOffer = offer
+        let offerPayload = Payload(type: ProtocolConst.msgTypeClipOffer, clip_offer: offer)
+        for id in offerIDs {
+            router.deliver(payload: offerPayload, onlyDeviceID: id)
+        }
+    }
+
+    private func offerForReplay(to deviceID: String, cap: Int, localID: String) -> ClipOffer? {
+        if var offer = localOffer, offer.size <= Int64(cap), offer.expires_at > Int64(Date().timeIntervalSince1970) {
+            if offer.origin_device_id == deviceID {
+                offer.origin_device_id = localID
+            }
+            return offer
+        }
+        guard lastClipboard?.clipboard != nil else { return nil }
+        let offer = makeOffer(
+            content: ClipboardContent(
+                mime: lastClipboard?.clipboard?.mime ?? ProtocolConst.mimeClipboardPlain,
+                rawBytes: lastClipboardBody,
+                text: nil,
+                textFallback: lastClipboard?.clipboard?.text_fallback,
+                fileNames: lastClipboard?.clipboard?.file_names,
+                sha256: lastClipboard?.clipboard?.sha256 ?? "",
+                sourceApp: lastClipboard?.clipboard?.source_app
+            ),
+            origin: localID,
+            transient: config?.mark_transient == true
+        )
+        try? clipExchange?.store.put(offer: offer, body: lastClipboardBody)
+        localOffer = offer
+        return offer.size <= Int64(cap) ? offer : nil
+    }
+
+    private func makeOffer(content: ClipboardContent, origin: String, transient: Bool) -> ClipOffer {
+        ClipOffer(
+            offer_id: UUID().uuidString.lowercased(),
+            origin_device_id: origin,
+            kind: clipKind(content.mime),
+            mime: content.mime,
+            size: Int64(content.rawBytes.count),
+            sha256: content.sha256,
+            file_names: content.fileNames,
+            text_fallback: content.textFallback,
+            transient: transient,
+            expires_at: Int64(Date().addingTimeInterval(5 * 60).timeIntervalSince1970)
+        )
+    }
+
+    private func clipKind(_ mime: String) -> String {
+        if mime == ProtocolConst.mimeClipboardFiles { return ProtocolConst.clipKindFiles }
+        if mime == ProtocolConst.mimeClipboardHTML { return ProtocolConst.clipKindRTF }
+        if mime.hasPrefix("image/") { return ProtocolConst.clipKindImage }
+        return ProtocolConst.clipKindText
+    }
+
+    private func routeTip() -> String? {
+        guard currentStatus.connected || !lanPeerIDs.get().isEmpty else { return nil }
+        let lan = !lanPeerIDs.get().isEmpty
+        let relayOnly = !relayPeerIDs.get().subtracting(lanPeerIDs.get()).isEmpty
+        if lan && relayOnly {
+            return L10n.text("status.route_lan") + "\n" + L10n.text("status.route_relay")
+        }
+        if lan { return L10n.text("status.route_lan") }
+        return L10n.text("status.route_relay")
     }
 
     private func applyModuleHealth(_ module: L10n.Module, _ health: ModuleHealth) {
@@ -475,8 +865,252 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMenuStatus()
     }
 
+    private func ensureHistoryStore() -> ClipboardHistoryStore? {
+        if let historyStore { return historyStore }
+        do {
+            let store = try ClipboardHistoryStore()
+            historyStore = store
+            return store
+        } catch {
+            fputs("历史库打开失败: \(error)\n", stderr)
+            return nil
+        }
+    }
+
+    /// 只在历史开关打开时写入。调用方必须已经滤掉密码管理器和隐藏类型。
+    private func recordHistory(
+        kind: String,
+        mime: String,
+        sha256: String,
+        body: Data,
+        textFallback: String?,
+        fileNames: [String]?,
+        origin: String
+    ) {
+        guard config?.history_enabled == true, !body.isEmpty, !sha256.isEmpty else { return }
+        guard let store = ensureHistoryStore() else { return }
+        let items = config?.history_max_items ?? HistoryLimits.defaultItems
+        let megabytes = config?.history_max_mb ?? HistoryLimits.defaultMegabytes
+        do {
+            try store.record(
+                kind: kind,
+                mime: mime,
+                sha256: sha256,
+                body: body,
+                textFallback: textFallback,
+                fileNames: fileNames,
+                originDevice: origin,
+                maxItems: items,
+                maxMB: megabytes
+            )
+        } catch {
+            fputs("写入剪贴板历史失败: \(error)\n", stderr)
+        }
+    }
+
+    private func recordPulledOffer(_ offer: ClipOffer, data: Data) {
+        recordHistory(
+            kind: offer.kind,
+            mime: offer.mime,
+            sha256: offer.sha256,
+            body: data,
+            textFallback: offer.text_fallback,
+            fileNames: offer.file_names,
+            origin: offer.origin_device_id
+        )
+    }
+
+    private func replyHistoryList(_ req: HistoryListReq, to deviceID: String) {
+        let items: [HistorySummary]
+        if config?.history_enabled == true, let store = ensureHistoryStore() {
+            let limit = (req.limit ?? 0) > 0 ? (req.limit ?? 100) : 100
+            let offset = max(0, req.offset ?? 0)
+            items = (try? store.list(query: req.query, limit: limit, offset: offset)) ?? []
+        } else {
+            items = []
+        }
+        router.deliver(
+            payload: Payload(
+                type: ProtocolConst.msgTypeHistoryListResp,
+                history_list_resp: HistoryListResp(req_id: req.req_id, items: items)
+            ),
+            onlyDeviceID: deviceID
+        )
+    }
+
+    private func performHistoryAction(_ action: HistoryAction, requester: String, localDeviceID: String) {
+        guard config?.history_enabled == true else {
+            replyHistoryAction(reqID: action.req_id, ok: false, error: "disabled", to: requester)
+            return
+        }
+        guard let store = ensureHistoryStore() else {
+            replyHistoryAction(reqID: action.req_id, ok: false, error: "missing", to: requester)
+            return
+        }
+        do {
+            switch action.action {
+            case "pin":
+                guard let id = action.id, !id.isEmpty else {
+                    replyHistoryAction(reqID: action.req_id, ok: false, error: "missing", to: requester)
+                    return
+                }
+                try store.setPinned(id: id, pinned: true)
+            case "unpin":
+                guard let id = action.id, !id.isEmpty else {
+                    replyHistoryAction(reqID: action.req_id, ok: false, error: "missing", to: requester)
+                    return
+                }
+                try store.setPinned(id: id, pinned: false)
+            case "delete":
+                guard let id = action.id, !id.isEmpty else {
+                    replyHistoryAction(reqID: action.req_id, ok: false, error: "missing", to: requester)
+                    return
+                }
+                try store.delete(id: id)
+            case "clear":
+                try store.clearAll()
+                historyWindow?.reload()
+            case "paste":
+                guard let id = action.id, !id.isEmpty else {
+                    replyHistoryAction(reqID: action.req_id, ok: false, error: "missing", to: requester)
+                    return
+                }
+                guard let item = try store.payload(id: id), !item.body.isEmpty else {
+                    replyHistoryAction(reqID: action.req_id, ok: false, error: "missing", to: requester)
+                    return
+                }
+                try sendHistoryPaste(item, to: requester, localDeviceID: localDeviceID)
+            default:
+                replyHistoryAction(reqID: action.req_id, ok: false, error: "bad_action", to: requester)
+                return
+            }
+        } catch {
+            replyHistoryAction(reqID: action.req_id, ok: false, error: "missing", to: requester)
+            return
+        }
+        replyHistoryAction(reqID: action.req_id, ok: true, error: nil, to: requester)
+        historyWindow?.reload()
+    }
+
+    private func sendHistoryPaste(_ item: HistoryPayload, to deviceID: String, localDeviceID: String) throws {
+        if item.body.count <= ProtocolConst.lazyPullThreshold {
+            let sync = ClipboardSync(
+                origin_device_id: localDeviceID,
+                mime: item.summary.mime,
+                sha256: item.sha256,
+                text_fallback: item.textFallback,
+                file_names: item.summary.file_names
+            )
+            router.deliver(
+                payload: Payload(type: ProtocolConst.msgTypeClipboard, clipboard: sync),
+                body: item.body,
+                onlyDeviceID: deviceID
+            )
+            return
+        }
+        ensureClipExchange()
+        let content = ClipboardContent(
+            mime: item.summary.mime,
+            rawBytes: item.body,
+            text: nil,
+            textFallback: item.textFallback,
+            fileNames: item.summary.file_names,
+            sha256: item.sha256,
+            sourceApp: nil
+        )
+        let offer = makeOffer(content: content, origin: localDeviceID, transient: config?.mark_transient == true)
+        guard let exchange = clipExchange else {
+            throw HistoryStoreError.io("offer store missing")
+        }
+        try exchange.store.put(offer: offer, body: item.body)
+        router.deliver(
+            payload: Payload(type: ProtocolConst.msgTypeClipOffer, clip_offer: offer),
+            onlyDeviceID: deviceID
+        )
+    }
+
+    private func replyHistoryAction(reqID: String, ok: Bool, error: String?, to deviceID: String) {
+        router.deliver(
+            payload: Payload(
+                type: ProtocolConst.msgTypeHistoryActionResp,
+                history_action_resp: HistoryActionResp(req_id: reqID, ok: ok, error: error)
+            ),
+            onlyDeviceID: deviceID
+        )
+    }
+
+    @discardableResult
+    private func clearHistoryNow() -> Bool {
+        guard let store = ensureHistoryStore() else { return false }
+        do {
+            try store.clearAll()
+            historyWindow?.reload()
+            return true
+        } catch {
+            fputs("清空剪贴板历史失败: \(error)\n", stderr)
+            return false
+        }
+    }
+
+    @objc private func openHistory() {
+        guard config?.history_enabled == true, let store = ensureHistoryStore() else { return }
+        historyWindow?.close()
+        let window = HistoryWindow(store: store) { [weak self] id in
+            self?.pasteHistory(id: id)
+        }
+        historyWindow = window
+        window.show()
+    }
+
+    private func pasteHistory(id: String) {
+        guard let store = historyStore, let item = try? store.payload(id: id), !item.body.isEmpty else { return }
+        let text = item.summary.mime.hasPrefix("text/") ? String(data: item.body, encoding: .utf8) : nil
+        let wrote: Bool
+        if modules?.hasClipboard == true {
+            wrote = modules?.installHistory(
+                mime: item.summary.mime,
+                text: text,
+                textFallback: item.textFallback,
+                rawBytes: item.body,
+                sha256: item.sha256
+            ) ?? false
+        } else {
+            wrote = LocalClipboardWrite.apply(
+                mime: item.summary.mime,
+                text: text,
+                textFallback: item.textFallback,
+                rawBytes: item.body,
+                sha256: item.sha256
+            )
+        }
+        guard wrote else { return }
+        let content = ClipboardContent(
+            mime: item.summary.mime,
+            rawBytes: item.body,
+            text: text,
+            textFallback: item.textFallback,
+            fileNames: item.summary.file_names,
+            sha256: item.sha256,
+            sourceApp: nil
+        )
+        if config?.enable_clipboard == true {
+            publishLocalClipboard(content)
+        } else {
+            recordHistory(
+                kind: item.summary.kind,
+                mime: item.summary.mime,
+                sha256: item.sha256,
+                body: item.body,
+                textFallback: item.textFallback,
+                fileNames: item.summary.file_names,
+                origin: identity?.deviceID ?? item.originDevice
+            )
+        }
+    }
+
     private func refreshMenuStatus() {
         let cfg = config
+        historyItem?.isHidden = cfg?.history_enabled != true
         let hasConfig = cfg != nil
         clipboardItem.isEnabled = hasConfig
         smsItem.isEnabled = hasConfig
@@ -502,6 +1136,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             break
         }
         guard cfg != nil else { return }
+        connStatusMenuItem.toolTip = routeTip()
         if currentStatus.e2eeReady {
             connStatusMenuItem.title = L10n.text("status.connected")
         } else if currentStatus.connected && currentStatus.peerOnline {
@@ -568,7 +1203,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if cfg.enable_focus {
             publishFocus(force: true)
         } else if focusSessionReady {
-            relayClient?.sendPayload(Payload(
+            router.deliver(payload: Payload(
                 type: ProtocolConst.msgTypeDoNotDisturb,
                 dnd: DoNotDisturbState(enabled: false)
             ))
@@ -596,6 +1231,62 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 // MARK: - CLI 入口
+
+/// 后台剪贴板读取要知道有没有 Linux 在线，不能直接碰主线程上的状态。
+final class OnlineFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var online = false
+
+    func set(_ value: Bool) {
+        lock.lock()
+        online = value
+        lock.unlock()
+    }
+
+    func get() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return online
+    }
+}
+
+final class IDSet: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ids: Set<String> = []
+
+    func set(_ ids: Set<String>) {
+        lock.lock()
+        self.ids = ids
+        lock.unlock()
+    }
+
+    func get() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return ids
+    }
+}
+
+final class IntBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int
+
+    init(_ value: Int) {
+        self.value = value
+    }
+
+    func set(_ value: Int) {
+        lock.lock()
+        self.value = value
+        lock.unlock()
+    }
+
+    func get() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
 
 func parseArgValue(_ flag: String, in args: [String]) -> String? {
     guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }

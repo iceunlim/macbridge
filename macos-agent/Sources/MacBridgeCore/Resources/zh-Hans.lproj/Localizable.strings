@@ -9,6 +9,8 @@
 "module.line" = "%@：%@";
 
 "status.connected" = "已连接";
+"status.route_lan" = "通道：局域网直连";
+"status.route_relay" = "通道：中继转发";
 "status.connecting_short" = "正在连接";
 "status.waiting_short" = "等待 Linux";
 "status.handshake_short" = "正在握手";
@@ -19,6 +21,7 @@
 "menu.sync_sms" = "同步短信";
 "menu.sync_calls" = "同步来电";
 "menu.sync_focus" = "同步勿扰";
+"menu.history" = "剪贴板历史…";
 "tip.clipboard" = "开启后，Mac 与已连接的 Linux 双向同步剪贴板。关闭后，所有 Linux 的剪贴板同步都会停止。";
 "tip.sms" = "开启后，将 Mac 收到的短信转发给 Linux。关闭后，所有 Linux 都不再收到短信。";
 "tip.calls" = "开启后，将 Mac 收到的来电转发给 Linux。关闭后，所有 Linux 都不再收到来电。";
@@ -52,6 +55,11 @@
 "settings.test" = "测试";
 "settings.relay_invalid" = "地址需要是 ws:// 或 wss://，并且以 /ws 结尾";
 "settings.clip_limit" = "剪贴板上限（MiB）";
+"settings.clip_kinds" = "类型";
+"settings.clip_text" = "纯文本";
+"settings.clip_rtf" = "富文本";
+"settings.clip_image" = "图片";
+"settings.clip_files" = "文件";
 "settings.otp_patterns" = "验证码正则";
 "settings.otp_keywords" = "额外关键词";
 "settings.otp_excluded" = "排除号码";
@@ -63,6 +71,28 @@
 "settings.group_general" = "通用";
 "settings.group_otp" = "验证码";
 "settings.group_clipboard" = "剪贴板";
+"settings.lan_direct" = "局域网直连";
+"settings.lan_clip_limit" = "局域网剪贴板上限（MiB）";
+"settings.mark_transient" = "跳过第三方剪贴板历史";
+"settings.mark_transient_help" = "开启后，大块剪贴板会标成临时内容，剪贴板历史工具不会自动拉取。关闭后，这些工具可能会立刻读取，从而增加同步延迟。";
+"settings.history_section" = "剪贴板历史";
+"settings.history_enabled" = "启用剪贴板历史";
+"settings.history_help" = "历史只保存在这台 Mac 上。Mac 和 Linux 可以浏览并重新粘贴最近的条目。已忽略的应用（包括密码管理器）不会被记录。";
+"settings.history_max_items" = "最多保留条数";
+"settings.history_max_mb" = "历史缓存上限（MiB）";
+"settings.history_clear" = "清空历史";
+"settings.history_cleared" = "已清空";
+"history.title" = "剪贴板历史";
+"history.search" = "搜索";
+"history.pin" = "固定";
+"history.unpin" = "取消固定";
+"history.delete" = "删除";
+"history.clear" = "清空历史";
+"history.empty" = "没有历史记录";
+"history.kind.text" = "文本";
+"history.kind.rtf" = "富文本";
+"history.kind.image" = "图片";
+"history.kind.files" = "文件";
 "settings.group_updates" = "更新";
 "update.current_version" = "当前版本";
 "update.auto_check" = "自动检查更新";

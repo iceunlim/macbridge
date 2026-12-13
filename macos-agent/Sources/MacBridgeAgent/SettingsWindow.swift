@@ -21,9 +21,10 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         config: AgentConfig,
         updater: UpdateController,
         diskAccess: @escaping () -> DiskAccessState,
+        onClearHistory: @escaping () -> Bool,
         onSave: @escaping (AgentConfig) -> Void
     ) {
-        let model = SettingsFormModel(config: config, diskAccess: diskAccess, onSave: onSave)
+        let model = SettingsFormModel(config: config, diskAccess: diskAccess, onClearHistory: onClearHistory, onSave: onSave)
         self.model = model
         let hosting = NSHostingController(rootView: SettingsRoot(model: model, updater: updater))
         let window = KeyableWindow(contentViewController: hosting)
@@ -86,18 +87,37 @@ private final class SettingsFormModel: ObservableObject {
     @Published var keywords = ""
     @Published var excluded = ""
     @Published var ignored = ""
+    @Published var clipText = true
+    @Published var clipRTF = true
+    @Published var clipImage = true
+    @Published var clipFiles = true
+    @Published var lanDirect = true
+    @Published var lanMaxMiB = 200
+    @Published var markTransient = true
+    @Published var historyEnabled = false
+    @Published var historyMaxItems = HistoryLimits.defaultItems
+    @Published var historyMaxMB = HistoryLimits.defaultMegabytes
+    @Published var historyNote = ""
     @Published var disk = DiskAccessState.checking
     @Published var contacts = ContactsAccess.notDetermined
 
     fileprivate var closeWindow: () -> Void = {}
     private var config: AgentConfig
     private let diskAccess: () -> DiskAccessState
+    private let onClearHistory: () -> Bool
     private let onSave: (AgentConfig) -> Void
     private var applyingLaunch = false
+    private var historyNoteTask: Task<Void, Never>?
 
-    init(config: AgentConfig, diskAccess: @escaping () -> DiskAccessState, onSave: @escaping (AgentConfig) -> Void) {
+    init(
+        config: AgentConfig,
+        diskAccess: @escaping () -> DiskAccessState,
+        onClearHistory: @escaping () -> Bool,
+        onSave: @escaping (AgentConfig) -> Void
+    ) {
         self.config = config
         self.diskAccess = diskAccess
+        self.onClearHistory = onClearHistory
         self.onSave = onSave
     }
 
@@ -111,6 +131,17 @@ private final class SettingsFormModel: ObservableObject {
         keywords = SettingsText.render(lines: shared.otp_keywords ?? [])
         excluded = SettingsText.render(lines: shared.otp_excluded_numbers)
         ignored = SettingsText.render(lines: config.ignored_apps)
+        clipText = shared.clip_text
+        clipRTF = shared.clip_rtf
+        clipImage = shared.clip_image
+        clipFiles = shared.clip_files
+        lanDirect = shared.lan_direct_enabled
+        let lanMiB = max(1, shared.lan_max_clip_bytes / (1024 * 1024))
+        lanMaxMiB = min(1024, lanMiB)
+        markTransient = shared.mark_transient
+        historyEnabled = shared.history_enabled
+        historyMaxItems = shared.history_max_items
+        historyMaxMB = shared.history_max_mb
     }
 
     func refreshPermissions() {
@@ -195,7 +226,17 @@ private final class SettingsFormModel: ObservableObject {
             max_clip_bytes: max(1, maxMiB) * 1024 * 1024,
             otp_keywords: keywordLines.isEmpty ? nil : keywordLines,
             otp_patterns: SettingsText.lines(patterns),
-            otp_excluded_numbers: SettingsText.lines(excluded)
+            otp_excluded_numbers: SettingsText.lines(excluded),
+            clip_text: clipText,
+            clip_rtf: clipRTF,
+            clip_image: clipImage,
+            clip_files: clipFiles,
+            lan_direct_enabled: lanDirect,
+            lan_max_clip_bytes: max(1, lanMaxMiB) * 1024 * 1024,
+            mark_transient: markTransient,
+            history_enabled: historyEnabled,
+            history_max_items: historyMaxItems,
+            history_max_mb: historyMaxMB
         )
         var next = config.applying(shared)
         next.relay_url = relay
@@ -204,6 +245,17 @@ private final class SettingsFormModel: ObservableObject {
         config = next
         onSave(next)
         closeWindow()
+    }
+
+    func clearHistory() {
+        guard onClearHistory() else { return }
+        historyNote = L10n.text("settings.history_cleared")
+        historyNoteTask?.cancel()
+        historyNoteTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            self.historyNote = ""
+        }
     }
 
     private func openPrivacy(_ anchor: String) {
@@ -372,6 +424,12 @@ private struct ClipboardSettings: View {
 
     var body: some View {
         Form {
+            Section(L10n.text("settings.clip_kinds")) {
+                Toggle(L10n.text("settings.clip_text"), isOn: $model.clipText)
+                Toggle(L10n.text("settings.clip_rtf"), isOn: $model.clipRTF)
+                Toggle(L10n.text("settings.clip_image"), isOn: $model.clipImage)
+                Toggle(L10n.text("settings.clip_files"), isOn: $model.clipFiles)
+            }
             Section(L10n.text("settings.group_clipboard")) {
                 LabeledContent(L10n.text("settings.clip_limit")) {
                     HStack(spacing: 8) {
@@ -380,6 +438,48 @@ private struct ClipboardSettings: View {
                             .frame(minWidth: 32, alignment: .trailing)
                         Stepper("", value: $model.maxMiB, in: 1...1024)
                             .labelsHidden()
+                    }
+                }
+                Toggle(L10n.text("settings.lan_direct"), isOn: $model.lanDirect)
+                LabeledContent(L10n.text("settings.lan_clip_limit")) {
+                    HStack(spacing: 8) {
+                        Text("\(model.lanMaxMiB)")
+                            .monospacedDigit()
+                            .frame(minWidth: 32, alignment: .trailing)
+                        Stepper("", value: $model.lanMaxMiB, in: 1...1024)
+                            .labelsHidden()
+                    }
+                }
+                Toggle(L10n.text("settings.mark_transient"), isOn: $model.markTransient)
+                    .help(L10n.text("settings.mark_transient_help"))
+            }
+            Section(L10n.text("settings.history_section")) {
+                Toggle(L10n.text("settings.history_enabled"), isOn: $model.historyEnabled)
+                    .help(L10n.text("settings.history_help"))
+                if model.historyEnabled {
+                    LabeledContent(L10n.text("settings.history_max_items")) {
+                        HStack(spacing: 8) {
+                            Text("\(model.historyMaxItems)")
+                                .monospacedDigit()
+                                .frame(minWidth: 40, alignment: .trailing)
+                            Stepper("", value: $model.historyMaxItems, in: 10...1000, step: 10)
+                                .labelsHidden()
+                        }
+                    }
+                    LabeledContent(L10n.text("settings.history_max_mb")) {
+                        HStack(spacing: 8) {
+                            Text("\(model.historyMaxMB)")
+                                .monospacedDigit()
+                                .frame(minWidth: 40, alignment: .trailing)
+                            Stepper("", value: $model.historyMaxMB, in: 20...2048, step: 20)
+                                .labelsHidden()
+                        }
+                    }
+                    Button(L10n.text("settings.history_clear"), action: model.clearHistory)
+                    if !model.historyNote.isEmpty {
+                        Text(model.historyNote)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -514,7 +614,7 @@ private func permissionRow(
     .help(tip)
 }
 
-private final class KeyableWindow: NSWindow {
+final class KeyableWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }

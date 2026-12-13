@@ -85,6 +85,9 @@ import Testing
     #expect(decoded.otp_patterns == [])
     #expect(decoded.otp_excluded_numbers == [])
     #expect(decoded.enable_focus == true)
+    #expect(decoded.history_enabled == false)
+    #expect(decoded.history_max_items == 100)
+    #expect(decoded.history_max_mb == 200)
 }
 
 @Test func movesExistingSeedFileIntoKeychain() throws {

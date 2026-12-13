@@ -64,6 +64,12 @@ msgstr "Waiting for Mac"
 msgid "gnome.reconnecting"
 msgstr "Connecting"
 
+msgid "gnome.route_lan"
+msgstr "Route: LAN direct"
+
+msgid "gnome.route_relay"
+msgstr "Route: Relay"
+
 msgid "gnome.prefs.title"
 msgstr "Settings"
 
@@ -174,3 +180,30 @@ msgstr "Updated to v%s. Daemon restarting; panel extension takes effect after ne
 
 msgid "gnome.prefs.update_failed"
 msgstr "Update failed: %s"
+
+msgid "gnome.history"
+msgstr "Clipboard History"
+
+msgid "gnome.history_loading"
+msgstr "Loading…"
+
+msgid "gnome.history_empty"
+msgstr "No history"
+
+msgid "gnome.history_clear"
+msgstr "Clear History"
+
+msgid "gnome.history_offline"
+msgstr "Mac is offline"
+
+msgid "gnome.history_timeout"
+msgstr "No response"
+
+msgid "gnome.history_failed"
+msgstr "Couldn't load history"
+
+msgid "gnome.history_pin"
+msgstr "Pin"
+
+msgid "gnome.history_delete"
+msgstr "Delete"

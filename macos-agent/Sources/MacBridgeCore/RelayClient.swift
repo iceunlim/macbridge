@@ -17,7 +17,7 @@ public struct BridgeStatus: Sendable, Equatable {
 public final class RelayClient: @unchecked Sendable {
     private let config: AgentConfig
     private let identity: IdentityKeyPair
-    private let onPayload: @Sendable (Payload) -> Void
+    private let onPayload: @Sendable (Payload, Data, String) -> Void
     private let onStatusChange: @Sendable (BridgeStatus) -> Void
     private let onSessionReady: @Sendable (String) -> Void
     private let linuxKeys: [String: Curve25519.Signing.PublicKey]
@@ -38,7 +38,7 @@ public final class RelayClient: @unchecked Sendable {
     public init(
         config: AgentConfig,
         identity: IdentityKeyPair,
-        onPayload: @escaping @Sendable (Payload) -> Void,
+        onPayload: @escaping @Sendable (Payload, Data, String) -> Void,
         onStatusChange: @escaping @Sendable (BridgeStatus) -> Void,
         onSessionReady: @escaping @Sendable (String) -> Void = { _ in }
     ) throws {
@@ -85,22 +85,43 @@ public final class RelayClient: @unchecked Sendable {
         updateStatus(BridgeStatus())
     }
 
+    public func sessionDeviceIDs() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(ciphers.keys)
+    }
+
     /// onlyDeviceID 有值时只发给这一台，用于把当前剪贴板补给后上线的 Linux。
-    public func sendPayload(_ payload: Payload, exceptDeviceID: String? = nil, onlyDeviceID: String? = nil) {
-        guard let plain = try? JSONEncoder().encode(payload) else { return }
+    /// exceptDeviceIDs 里的设备已经从局域网送达，这里不再转发。
+    /// body 是剪贴板原文；短信、来电和设置传空 Data，仍走二进制帧。
+    @discardableResult
+    public func sendPayload(
+        _ payload: Payload,
+        body: Data = Data(),
+        exceptDeviceID: String? = nil,
+        onlyDeviceID: String? = nil,
+        exceptDeviceIDs: Set<String> = []
+    ) -> Bool {
+        guard let plain = try? BinaryInner.encode(payload: payload, body: body) else { return false }
         lock.lock()
         let sessions = ciphers
         let activeTask = task
         lock.unlock()
 
-        guard let activeTask, !sessions.isEmpty else { return }
+        guard let activeTask, !sessions.isEmpty else { return false }
+        var sent = false
         for (deviceID, activeCipher) in sessions {
             if let onlyDeviceID, deviceID != onlyDeviceID { continue }
-            if deviceID == exceptDeviceID { continue }
-            guard var env = try? activeCipher.seal(plain) else { continue }
-            env.to = deviceID
-            sendEnvelope(env, over: activeTask)
+            if deviceID == exceptDeviceID || exceptDeviceIDs.contains(deviceID) { continue }
+            guard let frame = try? activeCipher.sealBinary(plain, to: deviceID, deviceID: nil) else { continue }
+            sent = true
+            activeTask.send(.data(frame)) { [weak self] error in
+                if let error {
+                    self?.handleDisconnect(wsTask: activeTask, reason: error.localizedDescription)
+                }
+            }
         }
+        return sent
     }
 
     private func connectNow() {
@@ -117,7 +138,7 @@ public final class RelayClient: @unchecked Sendable {
         }
 
         let wsTask = session.webSocketTask(with: url)
-        wsTask.maximumMessageSize = 16 * 1024 * 1024
+        wsTask.maximumMessageSize = ProtocolConst.maxWSMessageBytes
 
         lock.lock()
         task = wsTask
@@ -135,14 +156,15 @@ public final class RelayClient: @unchecked Sendable {
             case .failure(let error):
                 self.handleDisconnect(wsTask: wsTask, reason: error.localizedDescription)
             case .success(let message):
-                let rawData: Data?
                 switch message {
-                case .string(let text): rawData = Data(text.utf8)
-                case .data(let data): rawData = data
-                @unknown default: rawData = nil
-                }
-                if let rawData, let env = try? JSONDecoder().decode(Envelope.self, from: rawData) {
-                    self.handleEnvelope(env, over: wsTask)
+                case .string(let text):
+                    if let env = try? JSONDecoder().decode(Envelope.self, from: Data(text.utf8)) {
+                        self.handleEnvelope(env, over: wsTask)
+                    }
+                case .data(let data):
+                    self.handleBinaryFrame(data)
+                @unknown default:
+                    break
                 }
                 self.receiveNext(over: wsTask)
             }
@@ -307,9 +329,35 @@ public final class RelayClient: @unchecked Sendable {
         do {
             let plain = try chosen.open(env)
             let payload = try JSONDecoder().decode(Payload.self, from: plain)
-            onPayload(payload)
+            onPayload(payload, Data(), deviceID)
         } catch {
             log("failed to open relay_data: \(error)")
+        }
+    }
+
+    private func handleBinaryFrame(_ data: Data) {
+        guard let decoded = try? BinaryFrame.decode(data) else {
+            log("ignored malformed binary frame")
+            return
+        }
+        let header = decoded.0
+        guard let deviceID = header.device_id, !deviceID.isEmpty else {
+            log("binary frame missing device_id")
+            return
+        }
+        lock.lock()
+        let chosen = ciphers[deviceID]
+        lock.unlock()
+        guard let chosen else {
+            log("binary frame has no session for \(deviceID)")
+            return
+        }
+        do {
+            let plain = try chosen.openBinary(data)
+            let (payload, body) = try BinaryInner.decode(plain)
+            onPayload(payload, body, deviceID)
+        } catch {
+            log("failed to open binary frame: \(error)")
         }
     }
 

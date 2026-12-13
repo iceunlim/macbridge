@@ -15,6 +15,8 @@ public enum ProtocolConst {
     public static let opE2EEHelloAck = "e2ee_hello_ack"
     public static let opRelayData = "relay_data"
     public static let opError = "error"
+    public static let opLANPing = "lan_ping"
+    public static let opLANPong = "lan_pong"
 
     public static let msgTypeClipboard = "clipboard_sync"
     public static let msgTypeSMS = "sms_received"
@@ -23,8 +25,33 @@ public enum ProtocolConst {
     public static let msgTypeRulesGet = "rules_get"
     public static let msgTypeRulesPut = "rules_put"
     public static let msgTypeRulesState = "rules_state"
+    public static let msgTypeLANEndpoints = "lan_endpoints"
+    public static let msgTypeClipOffer = "clip_offer"
+    public static let msgTypeClipPull = "clip_pull"
+    public static let msgTypeClipChunk = "clip_chunk"
+    public static let msgTypeClipPullErr = "clip_pull_err"
+    public static let msgTypeHistoryList = "history_list"
+    public static let msgTypeHistoryListResp = "history_list_resp"
+    public static let msgTypeHistoryAction = "history_action"
+    public static let msgTypeHistoryActionResp = "history_action_resp"
+
+    public static let clipKindText = "text"
+    public static let clipKindRTF = "rtf"
+    public static let clipKindImage = "image"
+    public static let clipKindFiles = "files"
 
     public static let maxClipboardBytes = 10 * 1024 * 1024
+    public static let defaultLANMaxClipBytes = 200 * 1024 * 1024
+    public static let lazyPullThreshold = 256 * 1024
+    public static let clipChunkSize = 64 * 1024
+    public static let maxLANFrameBytes = 16 * 1024 * 1024
+    public static let maxWSMessageBytes = 64 * 1024 * 1024
+    public static let maxDecompressedBytes = 128 * 1024 * 1024
+    public static let binaryCompressMin = 512
+    public static let binaryFrameVersion: UInt8 = 0x02
+    public static let mimeClipboardPlain = "text/plain;charset=utf-8"
+    public static let mimeClipboardHTML = "text/html"
+    public static let mimeClipboardFiles = "application/x-macbridge-files"
     public static let pairCodePrefix = "macbridge1:"
     public static let authDomainPrefix = "macbridge-auth-v1\n"
     public static let handshakeDomainPrefix = "macbridge-hs-v1\n"
@@ -99,6 +126,15 @@ public struct Payload: Codable, Sendable {
     public var call: CallEvent?
     public var dnd: DoNotDisturbState?
     public var settings: SharedSettings?
+    public var lan_endpoints: LANEndpoints?
+    public var clip_offer: ClipOffer?
+    public var clip_pull: ClipPull?
+    public var clip_chunk: ClipChunk?
+    public var clip_pull_err: ClipPullErr?
+    public var history_list: HistoryListReq?
+    public var history_list_resp: HistoryListResp?
+    public var history_action: HistoryAction?
+    public var history_action_resp: HistoryActionResp?
 
     public init(
         type: String,
@@ -107,7 +143,16 @@ public struct Payload: Codable, Sendable {
         sms: SMSReceived? = nil,
         call: CallEvent? = nil,
         dnd: DoNotDisturbState? = nil,
-        settings: SharedSettings? = nil
+        settings: SharedSettings? = nil,
+        lan_endpoints: LANEndpoints? = nil,
+        clip_offer: ClipOffer? = nil,
+        clip_pull: ClipPull? = nil,
+        clip_chunk: ClipChunk? = nil,
+        clip_pull_err: ClipPullErr? = nil,
+        history_list: HistoryListReq? = nil,
+        history_list_resp: HistoryListResp? = nil,
+        history_action: HistoryAction? = nil,
+        history_action_resp: HistoryActionResp? = nil
     ) {
         self.type = type
         self.ts = ts
@@ -116,6 +161,195 @@ public struct Payload: Codable, Sendable {
         self.call = call
         self.dnd = dnd
         self.settings = settings
+        self.lan_endpoints = lan_endpoints
+        self.clip_offer = clip_offer
+        self.clip_pull = clip_pull
+        self.clip_chunk = clip_chunk
+        self.clip_pull_err = clip_pull_err
+        self.history_list = history_list
+        self.history_list_resp = history_list_resp
+        self.history_action = history_action
+        self.history_action_resp = history_action_resp
+    }
+}
+
+/// 历史列表里的一条摘要。正文留在 Mac，图片另附不超过 16 KiB 的 PNG 缩略图。
+public struct HistorySummary: Codable, Sendable, Equatable {
+    public var id: String
+    public var kind: String
+    public var mime: String
+    public var preview: String
+    public var size: Int64
+    public var pinned: Bool
+    public var created_at: Int64
+    public var file_names: [String]?
+    public var thumb_b64: String?
+
+    public init(
+        id: String,
+        kind: String,
+        mime: String,
+        preview: String,
+        size: Int64,
+        pinned: Bool,
+        created_at: Int64,
+        file_names: [String]? = nil,
+        thumb_b64: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.mime = mime
+        self.preview = preview
+        self.size = size
+        self.pinned = pinned
+        self.created_at = created_at
+        self.file_names = file_names
+        self.thumb_b64 = thumb_b64
+    }
+}
+
+public struct HistoryListReq: Codable, Sendable, Equatable {
+    public var req_id: String
+    public var query: String?
+    public var limit: Int?
+    public var offset: Int?
+
+    public init(req_id: String, query: String? = nil, limit: Int? = nil, offset: Int? = nil) {
+        self.req_id = req_id
+        self.query = query
+        self.limit = limit
+        self.offset = offset
+    }
+}
+
+public struct HistoryListResp: Codable, Sendable, Equatable {
+    public var req_id: String
+    public var items: [HistorySummary]
+
+    public init(req_id: String, items: [HistorySummary]) {
+        self.req_id = req_id
+        self.items = items
+    }
+}
+
+public struct HistoryAction: Codable, Sendable, Equatable {
+    public var req_id: String
+    public var action: String
+    public var id: String?
+
+    public init(req_id: String, action: String, id: String? = nil) {
+        self.req_id = req_id
+        self.action = action
+        self.id = id
+    }
+}
+
+public struct HistoryActionResp: Codable, Sendable, Equatable {
+    public var req_id: String
+    public var ok: Bool
+    public var error: String?
+
+    public init(req_id: String, ok: Bool, error: String? = nil) {
+        self.req_id = req_id
+        self.ok = ok
+        self.error = error
+    }
+}
+
+/// 历史条数默认 100，夹在 10…1000。容量默认 200 MiB，夹在 20…2048。非正数视为没写。
+public enum HistoryLimits {
+    public static let defaultItems = 100
+    public static let defaultMegabytes = 200
+
+    public static func items(_ raw: Int) -> Int {
+        guard raw > 0 else { return defaultItems }
+        return min(1000, max(10, raw))
+    }
+
+    public static func megabytes(_ raw: Int) -> Int {
+        guard raw > 0 else { return defaultMegabytes }
+        return min(2048, max(20, raw))
+    }
+}
+
+public struct LANEndpoints: Codable, Sendable, Equatable {
+    public var port: UInt16
+    public var ips: [String]
+
+    public init(port: UInt16, ips: [String]) {
+        self.port = port
+        self.ips = ips
+    }
+}
+
+public struct ClipOffer: Codable, Sendable, Equatable {
+    public var offer_id: String
+    public var origin_device_id: String
+    public var kind: String
+    public var mime: String
+    public var size: Int64
+    public var sha256: String
+    public var file_names: [String]?
+    public var text_fallback: String?
+    public var transient: Bool
+    public var expires_at: Int64
+
+    public init(
+        offer_id: String,
+        origin_device_id: String,
+        kind: String,
+        mime: String,
+        size: Int64,
+        sha256: String,
+        file_names: [String]? = nil,
+        text_fallback: String? = nil,
+        transient: Bool,
+        expires_at: Int64
+    ) {
+        self.offer_id = offer_id
+        self.origin_device_id = origin_device_id
+        self.kind = kind
+        self.mime = mime
+        self.size = size
+        self.sha256 = sha256
+        self.file_names = file_names
+        self.text_fallback = text_fallback
+        self.transient = transient
+        self.expires_at = expires_at
+    }
+}
+
+public struct ClipPull: Codable, Sendable, Equatable {
+    public var offer_id: String
+    public var requester_device_id: String?
+
+    public init(offer_id: String, requester_device_id: String? = nil) {
+        self.offer_id = offer_id
+        self.requester_device_id = requester_device_id
+    }
+}
+
+public struct ClipChunk: Codable, Sendable, Equatable {
+    public var offer_id: String
+    public var seq: UInt32
+    public var total_size: Int64
+    public var eof: Bool
+
+    public init(offer_id: String, seq: UInt32, total_size: Int64, eof: Bool) {
+        self.offer_id = offer_id
+        self.seq = seq
+        self.total_size = total_size
+        self.eof = eof
+    }
+}
+
+public struct ClipPullErr: Codable, Sendable, Equatable {
+    public var offer_id: String
+    public var reason: String
+
+    public init(offer_id: String, reason: String) {
+        self.offer_id = offer_id
+        self.reason = reason
     }
 }
 
@@ -126,6 +360,8 @@ public struct ClipboardSync: Codable, Sendable {
     public var text: String?
     public var data_b64: String?
     public var source_app: String?
+    public var text_fallback: String?
+    public var file_names: [String]?
 
     public init(
         origin_device_id: String,
@@ -133,7 +369,9 @@ public struct ClipboardSync: Codable, Sendable {
         sha256: String,
         text: String? = nil,
         data_b64: String? = nil,
-        source_app: String? = nil
+        source_app: String? = nil,
+        text_fallback: String? = nil,
+        file_names: [String]? = nil
     ) {
         self.origin_device_id = origin_device_id
         self.mime = mime
@@ -141,6 +379,8 @@ public struct ClipboardSync: Codable, Sendable {
         self.text = text
         self.data_b64 = data_b64
         self.source_app = source_app
+        self.text_fallback = text_fallback
+        self.file_names = file_names
     }
 }
 
@@ -258,6 +498,16 @@ public struct SharedSettings: Codable, Sendable, Equatable {
     public var otp_keywords: [String]?
     public var otp_patterns: [String]
     public var otp_excluded_numbers: [String]
+    public var clip_text: Bool
+    public var clip_rtf: Bool
+    public var clip_image: Bool
+    public var clip_files: Bool
+    public var lan_direct_enabled: Bool
+    public var lan_max_clip_bytes: Int
+    public var mark_transient: Bool
+    public var history_enabled: Bool
+    public var history_max_items: Int
+    public var history_max_mb: Int
 
     public init(
         enable_clipboard: Bool,
@@ -267,7 +517,17 @@ public struct SharedSettings: Codable, Sendable, Equatable {
         max_clip_bytes: Int,
         otp_keywords: [String]?,
         otp_patterns: [String],
-        otp_excluded_numbers: [String]
+        otp_excluded_numbers: [String],
+        clip_text: Bool = true,
+        clip_rtf: Bool = true,
+        clip_image: Bool = true,
+        clip_files: Bool = true,
+        lan_direct_enabled: Bool = true,
+        lan_max_clip_bytes: Int = ProtocolConst.defaultLANMaxClipBytes,
+        mark_transient: Bool = true,
+        history_enabled: Bool = false,
+        history_max_items: Int = HistoryLimits.defaultItems,
+        history_max_mb: Int = HistoryLimits.defaultMegabytes
     ) {
         self.enable_clipboard = enable_clipboard
         self.enable_sms = enable_sms
@@ -277,6 +537,16 @@ public struct SharedSettings: Codable, Sendable, Equatable {
         self.otp_keywords = otp_keywords
         self.otp_patterns = otp_patterns
         self.otp_excluded_numbers = otp_excluded_numbers
+        self.clip_text = clip_text
+        self.clip_rtf = clip_rtf
+        self.clip_image = clip_image
+        self.clip_files = clip_files
+        self.lan_direct_enabled = lan_direct_enabled
+        self.lan_max_clip_bytes = lan_max_clip_bytes
+        self.mark_transient = mark_transient
+        self.history_enabled = history_enabled
+        self.history_max_items = HistoryLimits.items(history_max_items)
+        self.history_max_mb = HistoryLimits.megabytes(history_max_mb)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -288,6 +558,16 @@ public struct SharedSettings: Codable, Sendable, Equatable {
         case otp_keywords
         case otp_patterns
         case otp_excluded_numbers
+        case clip_text
+        case clip_rtf
+        case clip_image
+        case clip_files
+        case lan_direct_enabled
+        case lan_max_clip_bytes
+        case mark_transient
+        case history_enabled
+        case history_max_items
+        case history_max_mb
     }
 
     public init(from decoder: Decoder) throws {
@@ -300,6 +580,16 @@ public struct SharedSettings: Codable, Sendable, Equatable {
         otp_keywords = try c.decodeIfPresent([String].self, forKey: .otp_keywords)
         otp_patterns = try c.decodeIfPresent([String].self, forKey: .otp_patterns) ?? []
         otp_excluded_numbers = try c.decodeIfPresent([String].self, forKey: .otp_excluded_numbers) ?? []
+        clip_text = try c.decodeIfPresent(Bool.self, forKey: .clip_text) ?? true
+        clip_rtf = try c.decodeIfPresent(Bool.self, forKey: .clip_rtf) ?? true
+        clip_image = try c.decodeIfPresent(Bool.self, forKey: .clip_image) ?? true
+        clip_files = try c.decodeIfPresent(Bool.self, forKey: .clip_files) ?? true
+        lan_direct_enabled = try c.decodeIfPresent(Bool.self, forKey: .lan_direct_enabled) ?? true
+        lan_max_clip_bytes = try c.decodeIfPresent(Int.self, forKey: .lan_max_clip_bytes) ?? ProtocolConst.defaultLANMaxClipBytes
+        mark_transient = try c.decodeIfPresent(Bool.self, forKey: .mark_transient) ?? true
+        history_enabled = try c.decodeIfPresent(Bool.self, forKey: .history_enabled) ?? false
+        history_max_items = HistoryLimits.items(try c.decodeIfPresent(Int.self, forKey: .history_max_items) ?? 0)
+        history_max_mb = HistoryLimits.megabytes(try c.decodeIfPresent(Int.self, forKey: .history_max_mb) ?? 0)
     }
 }
 
@@ -395,6 +685,16 @@ public struct AgentConfig: Codable, Sendable {
     public var otp_keywords: [String]?
     public var otp_patterns: [String]
     public var otp_excluded_numbers: [String]
+    public var clip_text: Bool
+    public var clip_rtf: Bool
+    public var clip_image: Bool
+    public var clip_files: Bool
+    public var lan_direct_enabled: Bool
+    public var lan_max_clip_bytes: Int
+    public var mark_transient: Bool
+    public var history_enabled: Bool
+    public var history_max_items: Int
+    public var history_max_mb: Int
 
     public init(
         relay_url: String,
@@ -409,7 +709,17 @@ public struct AgentConfig: Codable, Sendable {
         enable_focus: Bool = true,
         otp_keywords: [String]? = nil,
         otp_patterns: [String] = [],
-        otp_excluded_numbers: [String] = []
+        otp_excluded_numbers: [String] = [],
+        clip_text: Bool = true,
+        clip_rtf: Bool = true,
+        clip_image: Bool = true,
+        clip_files: Bool = true,
+        lan_direct_enabled: Bool = true,
+        lan_max_clip_bytes: Int = ProtocolConst.defaultLANMaxClipBytes,
+        mark_transient: Bool = true,
+        history_enabled: Bool = false,
+        history_max_items: Int = HistoryLimits.defaultItems,
+        history_max_mb: Int = HistoryLimits.defaultMegabytes
     ) {
         self.relay_url = relay_url
         self.pair_id = pair_id
@@ -424,6 +734,16 @@ public struct AgentConfig: Codable, Sendable {
         self.otp_keywords = otp_keywords
         self.otp_patterns = otp_patterns
         self.otp_excluded_numbers = otp_excluded_numbers
+        self.clip_text = clip_text
+        self.clip_rtf = clip_rtf
+        self.clip_image = clip_image
+        self.clip_files = clip_files
+        self.lan_direct_enabled = lan_direct_enabled
+        self.lan_max_clip_bytes = lan_max_clip_bytes
+        self.mark_transient = mark_transient
+        self.history_enabled = history_enabled
+        self.history_max_items = HistoryLimits.items(history_max_items)
+        self.history_max_mb = HistoryLimits.megabytes(history_max_mb)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -440,6 +760,16 @@ public struct AgentConfig: Codable, Sendable {
         case otp_keywords
         case otp_patterns
         case otp_excluded_numbers
+        case clip_text
+        case clip_rtf
+        case clip_image
+        case clip_files
+        case lan_direct_enabled
+        case lan_max_clip_bytes
+        case mark_transient
+        case history_enabled
+        case history_max_items
+        case history_max_mb
     }
 
     /// 省略的可选字段使用默认值，便于手写的 config.json 只填配对信息。
@@ -458,6 +788,16 @@ public struct AgentConfig: Codable, Sendable {
         otp_keywords = try container.decodeIfPresent([String].self, forKey: .otp_keywords)
         otp_patterns = try container.decodeIfPresent([String].self, forKey: .otp_patterns) ?? []
         otp_excluded_numbers = try container.decodeIfPresent([String].self, forKey: .otp_excluded_numbers) ?? []
+        clip_text = try container.decodeIfPresent(Bool.self, forKey: .clip_text) ?? true
+        clip_rtf = try container.decodeIfPresent(Bool.self, forKey: .clip_rtf) ?? true
+        clip_image = try container.decodeIfPresent(Bool.self, forKey: .clip_image) ?? true
+        clip_files = try container.decodeIfPresent(Bool.self, forKey: .clip_files) ?? true
+        lan_direct_enabled = try container.decodeIfPresent(Bool.self, forKey: .lan_direct_enabled) ?? true
+        lan_max_clip_bytes = try container.decodeIfPresent(Int.self, forKey: .lan_max_clip_bytes) ?? ProtocolConst.defaultLANMaxClipBytes
+        mark_transient = try container.decodeIfPresent(Bool.self, forKey: .mark_transient) ?? true
+        history_enabled = try container.decodeIfPresent(Bool.self, forKey: .history_enabled) ?? false
+        history_max_items = HistoryLimits.items(try container.decodeIfPresent(Int.self, forKey: .history_max_items) ?? 0)
+        history_max_mb = HistoryLimits.megabytes(try container.decodeIfPresent(Int.self, forKey: .history_max_mb) ?? 0)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -475,6 +815,16 @@ public struct AgentConfig: Codable, Sendable {
         try container.encodeIfPresent(otp_keywords, forKey: .otp_keywords)
         try container.encode(otp_patterns, forKey: .otp_patterns)
         try container.encode(otp_excluded_numbers, forKey: .otp_excluded_numbers)
+        try container.encode(clip_text, forKey: .clip_text)
+        try container.encode(clip_rtf, forKey: .clip_rtf)
+        try container.encode(clip_image, forKey: .clip_image)
+        try container.encode(clip_files, forKey: .clip_files)
+        try container.encode(lan_direct_enabled, forKey: .lan_direct_enabled)
+        try container.encode(lan_max_clip_bytes, forKey: .lan_max_clip_bytes)
+        try container.encode(mark_transient, forKey: .mark_transient)
+        try container.encode(history_enabled, forKey: .history_enabled)
+        try container.encode(history_max_items, forKey: .history_max_items)
+        try container.encode(history_max_mb, forKey: .history_max_mb)
     }
 
     public func sharedSettings() -> SharedSettings {
@@ -486,7 +836,17 @@ public struct AgentConfig: Codable, Sendable {
             max_clip_bytes: max_clip_bytes,
             otp_keywords: otp_keywords,
             otp_patterns: otp_patterns,
-            otp_excluded_numbers: otp_excluded_numbers
+            otp_excluded_numbers: otp_excluded_numbers,
+            clip_text: clip_text,
+            clip_rtf: clip_rtf,
+            clip_image: clip_image,
+            clip_files: clip_files,
+            lan_direct_enabled: lan_direct_enabled,
+            lan_max_clip_bytes: lan_max_clip_bytes,
+            mark_transient: mark_transient,
+            history_enabled: history_enabled,
+            history_max_items: history_max_items,
+            history_max_mb: history_max_mb
         )
     }
 
@@ -498,7 +858,21 @@ public struct AgentConfig: Codable, Sendable {
         next.otp_keywords = keywords.isEmpty ? nil : keywords
         next.otp_patterns = shared.otp_patterns
         next.otp_excluded_numbers = shared.otp_excluded_numbers
+        next.clip_text = shared.clip_text
+        next.clip_rtf = shared.clip_rtf
+        next.clip_image = shared.clip_image
+        next.clip_files = shared.clip_files
+        next.lan_direct_enabled = shared.lan_direct_enabled
+        next.lan_max_clip_bytes = shared.lan_max_clip_bytes > 0 ? shared.lan_max_clip_bytes : next.lan_max_clip_bytes
+        next.mark_transient = shared.mark_transient
+        next.history_enabled = shared.history_enabled
+        next.history_max_items = HistoryLimits.items(shared.history_max_items)
+        next.history_max_mb = HistoryLimits.megabytes(shared.history_max_mb)
         return next
+    }
+
+    public func lanClipLimit() -> Int {
+        lan_max_clip_bytes > 0 ? lan_max_clip_bytes : ProtocolConst.defaultLANMaxClipBytes
     }
 
     public func pinnedLinuxKeys() -> [String] {

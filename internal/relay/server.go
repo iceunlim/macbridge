@@ -46,12 +46,19 @@ type allowedDevice struct {
 	pubKey   ed25519.PublicKey
 }
 
+// outbound 是写循环里的一条消息。控制帧走 JSON，业务帧走二进制且不解密。
+type outbound struct {
+	isBinary bool
+	env      protocol.Envelope
+	raw      []byte
+}
+
 type clientConn struct {
 	pairID   string
 	role     string
 	deviceID string
 	conn     *websocket.Conn
-	sendCh   chan protocol.Envelope
+	sendCh   chan outbound
 	cancel   context.CancelFunc
 }
 
@@ -128,7 +135,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		s.logger.Warn("websocket accept failed", "err", err)
 		return
 	}
-	conn.SetReadLimit(protocol.MaxEnvelopeBytes)
+	conn.SetReadLimit(protocol.MaxWSMessageBytes)
 	defer conn.CloseNow()
 
 	ctx, cancel := context.WithCancel(r.Context())
@@ -146,7 +153,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		role:     dev.role,
 		deviceID: dev.deviceID,
 		conn:     conn,
-		sendCh:   make(chan protocol.Envelope, sendQueueSize),
+		sendCh:   make(chan outbound, sendQueueSize),
 		cancel:   cancel,
 	}
 
@@ -156,7 +163,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.logger.Info("client connected", "pair_id", client.pairID, "role", client.role, "peer_online", peerOnline)
 
 	onlineCopy := peerOnline
-	if !enqueue(client.sendCh, protocol.Envelope{
+	if !enqueueText(client.sendCh, protocol.Envelope{
 		Version:    protocol.ProtocolVersion,
 		Op:         protocol.OpAuthOK,
 		Role:       client.role,
@@ -166,7 +173,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	online := true
 	for _, deviceID := range already {
-		if !enqueue(client.sendCh, protocol.Envelope{
+		if !enqueueText(client.sendCh, protocol.Envelope{
 			Version:    protocol.ProtocolVersion,
 			Op:         protocol.OpPeerStatus,
 			DeviceID:   deviceID,
@@ -269,7 +276,7 @@ func (s *Server) registerClient(c *clientConn) (bool, []string) {
 	}
 	online := true
 	for _, peer := range notify {
-		enqueue(peer.sendCh, protocol.Envelope{
+		enqueueText(peer.sendCh, protocol.Envelope{
 			Version:    protocol.ProtocolVersion,
 			Op:         protocol.OpPeerStatus,
 			DeviceID:   c.deviceID,
@@ -301,7 +308,7 @@ func (s *Server) unregisterClient(c *clientConn) {
 
 	offline := false
 	for _, peer := range notify {
-		enqueue(peer.sendCh, protocol.Envelope{
+		enqueueText(peer.sendCh, protocol.Envelope{
 			Version:    protocol.ProtocolVersion,
 			Op:         protocol.OpPeerStatus,
 			DeviceID:   c.deviceID,
@@ -312,18 +319,27 @@ func (s *Server) unregisterClient(c *clientConn) {
 
 func (s *Server) readLoop(ctx context.Context, c *clientConn) {
 	for {
-		var env protocol.Envelope
-		if err := wsjson.Read(ctx, c.conn, &env); err != nil {
+		kind, data, err := c.conn.Read(ctx)
+		if err != nil {
 			return
 		}
-		if env.Version != protocol.ProtocolVersion {
-			continue
-		}
-		switch env.Op {
-		case protocol.OpE2EEHello, protocol.OpE2EEHelloAck, protocol.OpRelayData:
-			s.forwardToPeer(c, env)
-		default:
-			// 忽略未识别帧，不暴露内部状态
+		switch kind {
+		case websocket.MessageText:
+			var env protocol.Envelope
+			if err := json.Unmarshal(data, &env); err != nil {
+				continue
+			}
+			if env.Version != protocol.ProtocolVersion {
+				continue
+			}
+			switch env.Op {
+			case protocol.OpE2EEHello, protocol.OpE2EEHelloAck, protocol.OpRelayData:
+				s.forwardToPeer(c, env)
+			default:
+				// 忽略未识别帧，不暴露内部状态
+			}
+		case websocket.MessageBinary:
+			s.forwardBinary(c, data)
 		}
 	}
 }
@@ -337,8 +353,32 @@ func (s *Server) forwardToPeer(sender *clientConn, env protocol.Envelope) {
 	targets := s.targetsLocked(sender, env.To)
 	s.mu.RUnlock()
 	for _, peer := range targets {
-		if !enqueue(peer.sendCh, env) {
+		if !enqueueText(peer.sendCh, env) {
 			s.logger.Warn("peer send queue full, dropping frame", "pair_id", sender.pairID, "target", peer.deviceID)
+		}
+	}
+}
+
+func (s *Server) forwardBinary(sender *clientConn, frame []byte) {
+	header, ciphertext, err := protocol.DecodeBinaryFrame(frame)
+	if err != nil {
+		return
+	}
+	// 只改路由头。密文保持原样，避免中继碰到会话密钥。
+	if sender.role == protocol.RoleLinux {
+		header.DeviceID = sender.deviceID
+	}
+	repacked, err := protocol.EncodeBinaryFrame(header, ciphertext)
+	if err != nil {
+		return
+	}
+	s.mu.RLock()
+	targets := s.targetsLocked(sender, header.To)
+	s.mu.RUnlock()
+	msg := outbound{isBinary: true, raw: repacked}
+	for _, peer := range targets {
+		if !enqueue(peer.sendCh, msg) {
+			s.logger.Warn("peer send queue full, dropping binary frame", "pair_id", sender.pairID, "target", peer.deviceID)
 		}
 	}
 }
@@ -380,11 +420,17 @@ func (s *Server) writeLoop(ctx context.Context, c *clientConn) {
 		select {
 		case <-ctx.Done():
 			return
-		case env := <-c.sendCh:
+		case msg := <-c.sendCh:
 			wctx, cancel := context.WithTimeout(ctx, writeTimeout)
-			raw, err := json.Marshal(env)
-			if err == nil {
-				err = c.conn.Write(wctx, websocket.MessageText, raw)
+			var err error
+			if msg.isBinary {
+				err = c.conn.Write(wctx, websocket.MessageBinary, msg.raw)
+			} else {
+				var raw []byte
+				raw, err = json.Marshal(msg.env)
+				if err == nil {
+					err = c.conn.Write(wctx, websocket.MessageText, raw)
+				}
 			}
 			cancel()
 			if err != nil {
@@ -403,9 +449,13 @@ func (s *Server) writeLoop(ctx context.Context, c *clientConn) {
 	}
 }
 
-func enqueue(ch chan protocol.Envelope, env protocol.Envelope) bool {
+func enqueueText(ch chan outbound, env protocol.Envelope) bool {
+	return enqueue(ch, outbound{env: env})
+}
+
+func enqueue(ch chan outbound, msg outbound) bool {
 	select {
-	case ch <- env:
+	case ch <- msg:
 		return true
 	default:
 		return false

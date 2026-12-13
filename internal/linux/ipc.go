@@ -3,38 +3,70 @@ package linux
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/iceunlim/macbridge/internal/protocol"
 )
 
+// IPCInlineLimit 以上的剪贴板不再塞进 NDJSON，改走运行时目录里的 0600 临时文件。
+const IPCInlineLimit = 256 * 1024
+
 // IPCMessage 是 Linux 守护进程与 GNOME Shell 扩展之间 NDJSON 本地通信的协议帧。
 type IPCMessage struct {
-	Type             string                   `json:"type"` // clip_changed | set_clip | status | control | config | config_update | rules_result
-	MIME             string                   `json:"mime,omitempty"`
-	DataB64          string                   `json:"data_b64,omitempty"`
-	Text             string                   `json:"text,omitempty"`
-	Action           string                   `json:"action,omitempty"`
-	Connected        bool                     `json:"connected,omitempty"`
-	PeerOnline       bool                     `json:"peer_online,omitempty"`
-	RelayURL         string                   `json:"relay_url,omitempty"`
-	SyncClipboard    *bool                    `json:"sync_clipboard,omitempty"`
-	SyncSMS          *bool                    `json:"sync_sms,omitempty"`
-	SyncCalls        *bool                    `json:"sync_calls,omitempty"`
-	SyncFocus        *bool                    `json:"sync_focus,omitempty"`
-	AutoCopyOTP      *bool                    `json:"auto_copy_otp,omitempty"`
-	AutoCheckUpdates *bool                    `json:"auto_check_updates,omitempty"`
-	Settings         *protocol.SharedSettings `json:"settings,omitempty"`
-	RulesOK          *bool                    `json:"rules_ok,omitempty"`
-	RulesError       string                   `json:"rules_error,omitempty"`
-	Update           *UpdateStatus            `json:"update,omitempty"`
+	Type             string                    `json:"type"` // clip_changed | set_clip | set_clip_offer | pull_offer | offer_ready | status | control | config | config_update | rules_result
+	MIME             string                    `json:"mime,omitempty"`
+	DataB64          string                    `json:"data_b64,omitempty"`
+	Text             string                    `json:"text,omitempty"`
+	FilePath         string                    `json:"file_path,omitempty"`
+	TextFallback     string                    `json:"text_fallback,omitempty"`
+	FileNames        []string                  `json:"file_names,omitempty"`
+	OfferID          string                    `json:"offer_id,omitempty"`
+	Offer            *ClipOfferView            `json:"offer,omitempty"`
+	Error            string                    `json:"error,omitempty"`
+	Transport        string                    `json:"transport,omitempty"`
+	Action           string                    `json:"action,omitempty"`
+	Connected        bool                      `json:"connected,omitempty"`
+	PeerOnline       bool                      `json:"peer_online,omitempty"`
+	RelayURL         string                    `json:"relay_url,omitempty"`
+	SyncClipboard    *bool                     `json:"sync_clipboard,omitempty"`
+	SyncSMS          *bool                     `json:"sync_sms,omitempty"`
+	SyncCalls        *bool                     `json:"sync_calls,omitempty"`
+	SyncFocus        *bool                     `json:"sync_focus,omitempty"`
+	AutoCopyOTP      *bool                     `json:"auto_copy_otp,omitempty"`
+	AutoCheckUpdates *bool                     `json:"auto_check_updates,omitempty"`
+	Settings         *protocol.SharedSettings  `json:"settings,omitempty"`
+	RulesOK          *bool                     `json:"rules_ok,omitempty"`
+	RulesError       string                    `json:"rules_error,omitempty"`
+	Update           *UpdateStatus             `json:"update,omitempty"`
+	Query            string                    `json:"query,omitempty"`
+	Limit            int                       `json:"limit,omitempty"`
+	Offset           int                       `json:"offset,omitempty"`
+	ID               string                    `json:"id,omitempty"`
+	OK               *bool                     `json:"ok,omitempty"`
+	Items            []protocol.HistorySummary `json:"items,omitempty"`
+}
+
+// ClipOfferView 是发给 GNOME 扩展的懒拉取元数据，不含正文。
+type ClipOfferView struct {
+	OfferID      string   `json:"offer_id"`
+	Kind         string   `json:"kind"`
+	MIME         string   `json:"mime"`
+	Size         int64    `json:"size"`
+	FileNames    []string `json:"file_names,omitempty"`
+	TextFallback string   `json:"text_fallback,omitempty"`
+	Transient    bool     `json:"transient"`
 }
 
 // IPCServer 管理本地 Unix Domain Socket（0600），服务 GNOME Shell 剪贴板扩展。
@@ -48,6 +80,7 @@ type IPCServer struct {
 	lastStatus IPCMessage
 	lastConfig *IPCMessage
 	lastUpdate *IPCMessage
+	lastOffer  *IPCMessage
 }
 
 func DefaultSocketPath() string {
@@ -126,6 +159,7 @@ func (s *IPCServer) handleConn(ctx context.Context, conn net.Conn) {
 	status := s.lastStatus
 	config := s.lastConfig
 	update := s.lastUpdate
+	offer := s.lastOffer
 	s.mu.Unlock()
 
 	s.logger.Info("GNOME extension connected to local IPC")
@@ -135,6 +169,9 @@ func (s *IPCServer) handleConn(ctx context.Context, conn net.Conn) {
 	}
 	if update != nil {
 		_ = writeIPC(conn, *update)
+	}
+	if offer != nil {
+		_ = writeIPC(conn, *offer)
 	}
 
 	go func() {
@@ -174,6 +211,13 @@ func (s *IPCServer) Broadcast(msg IPCMessage) {
 	if msg.Type == "update_status" {
 		s.lastUpdate = &msg
 	}
+	if msg.Type == "set_clip_offer" {
+		cp := msg
+		s.lastOffer = &cp
+	}
+	if msg.Type == "set_clip" {
+		s.lastOffer = nil
+	}
 	conns := make([]net.Conn, 0, len(s.clients))
 	for c := range s.clients {
 		conns = append(conns, c)
@@ -185,6 +229,95 @@ func (s *IPCServer) Broadcast(msg IPCMessage) {
 			_ = c.Close()
 		}
 	}
+}
+
+// IPCDir 是扩展和守护进程交换大块剪贴板的目录。
+func IPCDir() string {
+	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
+		return filepath.Join(runtimeDir, "macbridge-ipc")
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("macbridge-ipc-%d", os.Getuid()))
+}
+
+// SpillIPCBytes 把超过内联上限的正文写成 0600 文件。未超过时 path 为空，调用方继续内联。
+func SpillIPCBytes(payload []byte) (string, error) {
+	if len(payload) <= IPCInlineLimit {
+		return "", nil
+	}
+	dir := IPCDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	_ = pruneOldIPCFiles(dir, 10*time.Minute)
+	var name [16]byte
+	if _, err := io.ReadFull(rand.Reader, name[:]); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, hex.EncodeToString(name[:]))
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// ConsumeIPCFile 读取并删除 IPC 临时文件。路径必须落在 IPCDir 内，且不能是符号链接。
+func ConsumeIPCFile(path string, maxBytes int64) ([]byte, error) {
+	abs, err := ipcPathInside(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, errors.New("ipc file is not a regular file")
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		_ = os.Remove(abs)
+		return nil, ErrClipboardTooLarge
+	}
+	data, err := os.ReadFile(abs)
+	_ = os.Remove(abs)
+	if err != nil {
+		return nil, err
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, ErrClipboardTooLarge
+	}
+	return data, nil
+}
+
+func ipcPathInside(path string) (string, error) {
+	dir, err := filepath.Abs(IPCDir())
+	if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(dir, abs)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return "", ErrUnsafeClipboardPath
+	}
+	return abs, nil
+}
+
+func pruneOldIPCFiles(dir string, maxAge time.Duration) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil || now.Sub(info.ModTime()) <= maxAge {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, entry.Name()))
+	}
+	return nil
 }
 
 func writeIPC(conn net.Conn, msg IPCMessage) error {

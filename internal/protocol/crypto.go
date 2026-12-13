@@ -269,6 +269,55 @@ func (s *SessionCipher) SessionID() string {
 	return s.sessionID
 }
 
+// SealBinary 用与 Seal 相同的 nonce 和 AAD 加密内层明文，返回完整二进制帧。
+// to 是 Mac 指定的目标 Linux；deviceID 由 Linux 填写，中继会改写成已认证的设备 ID。
+func (s *SessionCipher) SealBinary(plaintext []byte, to, deviceID string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.sendSeq++
+	seq := s.sendSeq
+	nonce := BuildNonce(seq)
+	aad := BuildAAD(s.sessionID, s.sendDir, seq)
+	combined := s.sendAEAD.Seal(nil, nonce, plaintext, aad)
+	return EncodeBinaryFrame(BinaryRouteHeader{
+		To:        to,
+		DeviceID:  deviceID,
+		SessionID: s.sessionID,
+		Dir:       s.sendDir,
+		Seq:       seq,
+	}, combined)
+}
+
+// OpenBinary 校验会话、方向和序号后解密二进制帧，返回内层明文。失败不推进防重放序号。
+func (s *SessionCipher) OpenBinary(frame []byte) ([]byte, error) {
+	header, ciphertext, err := DecodeBinaryFrame(frame)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if header.SessionID != s.sessionID {
+		return nil, ErrSessionMismatch
+	}
+	if header.Dir != s.recvDir {
+		return nil, ErrDirectionInvalid
+	}
+	if header.Seq == 0 || header.Seq <= s.lastRecvSeq {
+		return nil, ErrReplayDetected
+	}
+	nonce := BuildNonce(header.Seq)
+	aad := BuildAAD(s.sessionID, header.Dir, header.Seq)
+	plaintext, err := s.recvAEAD.Open(nil, nonce, ciphertext, aad)
+	if err != nil {
+		return nil, fmt.Errorf("aead open failed: %w", err)
+	}
+	s.lastRecvSeq = header.Seq
+	return plaintext, nil
+}
+
 // Seal 加密明文并生成可直接发送给 Relay 的外层 Envelope。
 func (s *SessionCipher) Seal(plaintext []byte) (Envelope, error) {
 	s.mu.Lock()

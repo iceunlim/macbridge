@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -21,7 +22,7 @@ import (
 )
 
 // version 由构建参数 -ldflags "-X main.version=..." 注入。
-var version = "0.2.0"
+var version = "0.5.0"
 
 func defaultConfigDir() string {
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
@@ -273,10 +274,34 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 	guard := linux.NewClipboardGuard(3 * time.Second)
 	var lastConnected atomic.Bool
 	var lastPeerOnline atomic.Bool
+	var sentMu sync.Mutex
+	var lastSentHash string
+	clearSentHash := func() {
+		sentMu.Lock()
+		lastSentHash = ""
+		sentMu.Unlock()
+	}
+	rememberSentHash := func(hash string) {
+		sentMu.Lock()
+		lastSentHash = hash
+		sentMu.Unlock()
+	}
+	alreadySent := func(hash string) bool {
+		sentMu.Lock()
+		defer sentMu.Unlock()
+		return hash != "" && hash == lastSentHash
+	}
 
 	var ipc *linux.IPCServer
 	var client *linux.BridgeClient
+	var lanClient *linux.LANClient
+	var clipSvc *linux.ClipService
 	var focus *linux.FocusSync
+	var transport atomic.Value
+	var handleRemote func(*protocol.Payload, []byte, bool)
+	var sendToMac func(*protocol.Payload, []byte) error
+	historyBroker := linux.NewHistoryBroker()
+	transport.Store("relay")
 
 	reconcileFocus := func() {
 		if focus == nil {
@@ -293,10 +318,15 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 
 	broadcastStatus := func() {
 		if ipc != nil {
+			route, _ := transport.Load().(string)
+			if route == "" {
+				route = "relay"
+			}
 			ipc.Broadcast(linux.IPCMessage{
 				Type:       "status",
 				Connected:  lastConnected.Load(),
 				PeerOnline: lastPeerOnline.Load(),
+				Transport:  route,
 			})
 		}
 	}
@@ -358,7 +388,7 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 			Type:      protocol.MsgTypeRulesPut,
 			Timestamp: time.Now().Unix(),
 			Settings:  &settings,
-		})
+		}, nil)
 		if err != nil {
 			rulesWaiting.Store(false)
 			reportRules(false, "mac_offline")
@@ -371,7 +401,7 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 		_ = client.SendPayload(&protocol.Payload{
 			Type:      protocol.MsgTypeRulesGet,
 			Timestamp: time.Now().Unix(),
-		})
+		}, nil)
 	}
 
 	// share 为真时，这次写入就是用户复制，进入所有设备共用的剪贴板。
@@ -388,20 +418,55 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 				DataB64: base64.StdEncoding.EncodeToString(rawBytes),
 			})
 		}
-		if !share || !effectiveClip() || client == nil {
+		if !share || !effectiveClip() || sendToMac == nil || !lastPeerOnline.Load() || alreadySent(hash) {
 			return
 		}
-		_ = client.SendPayload(&protocol.Payload{
+		err := sendToMac(&protocol.Payload{
 			Type:      protocol.MsgTypeClipboard,
 			Timestamp: time.Now().Unix(),
 			Clipboard: &protocol.ClipboardSync{
 				OriginDeviceID: id.DeviceID(),
-				MIME:           "text/plain;charset=utf-8",
+				MIME:           protocol.MIMEClipboardPlain,
 				SHA256:         hash,
-				Text:           text,
+				TextFallback:   "",
 			},
-		})
+		}, rawBytes)
+		if err == nil {
+			rememberSentHash(hash)
+		}
 	}
+
+	peerPub, err := protocol.ParsePublicKeyBase64(cfg.PeerPubB64)
+	if err != nil {
+		logger.Error("parse peer public key failed", "err", err)
+		os.Exit(1)
+	}
+	clipSvc = linux.NewClipService("")
+	clipSvc.WarnEarly = func(offerID string, hits []string) {
+		logger.Warn("剪贴板在提供后 500ms 内被读取，可能有剪贴板历史扩展在自动拉取", "offer_id", offerID, "conflicts", hits)
+	}
+	lanClient = linux.NewLANClient(cfg.PairID, id, peerPub, logger, func(p *protocol.Payload, body []byte) {
+		if handleRemote != nil {
+			handleRemote(p, body, true)
+		}
+	}, func(route string) {
+		if route == "" {
+			route = "relay"
+		}
+		transport.Store(route)
+		broadcastStatus()
+	})
+	sendToMac = func(p *protocol.Payload, body []byte) error {
+		clipSvc.SetMaxBytes(linux.ExtractCap(lanClient.Ready(), maxClipN.Load(), int64(settingsHub.LANMaxClipBytes())))
+		if lanClient.Ready() {
+			return lanClient.SendPayload(p, body)
+		}
+		if client == nil {
+			return errors.New("relay client missing")
+		}
+		return client.SendPayload(p, body)
+	}
+	defer lanClient.Close()
 
 	notifier := linux.NewNotifier(logger, func(otp string) {
 		logger.Info("copying OTP to clipboard from notification action")
@@ -576,59 +641,79 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 			if changed {
 				broadcastConfig()
 			}
-		case "clip_changed":
-			if !effectiveClip() || client == nil {
-				return
-			}
-			var rawBytes []byte
-			var text string
+		case "pull_offer":
+			offerID := msg.OfferID
 			mime := msg.MIME
-			if strings.HasPrefix(mime, "text/") {
-				if msg.Text != "" {
-					text = msg.Text
-					rawBytes = []byte(text)
-				} else if msg.DataB64 != "" {
-					b, err := base64.StdEncoding.DecodeString(msg.DataB64)
-					if err != nil {
-						return
-					}
-					rawBytes = b
-					text = string(b)
-				}
-			} else if msg.DataB64 != "" {
-				b, err := base64.StdEncoding.DecodeString(msg.DataB64)
-				if err != nil {
+			go func() {
+				if clipSvc == nil || sendToMac == nil {
 					return
 				}
-				rawBytes = b
-			}
-			if len(rawBytes) == 0 || len(rawBytes) > int(maxClipN.Load()) {
+				ready := clipSvc.Fulfill(offerID, mime, sendToMac)
+				if ipc != nil {
+					ipc.Broadcast(ready)
+				}
+			}()
+		case "clip_changed":
+			if !effectiveClip() || sendToMac == nil || !lastPeerOnline.Load() {
+				if msg.FilePath != "" {
+					_, _ = linux.ConsumeIPCFile(msg.FilePath, maxClipN.Load())
+				}
 				return
 			}
-			hash := protocol.SHA256Hex(rawBytes)
-			if guard.ShouldIgnoreLocalChange(hash) {
+			if msg.Text != "" && guard.ShouldIgnoreLocalChange(protocol.SHA256Hex([]byte(msg.Text))) {
 				return
 			}
-			clip := &protocol.ClipboardSync{
-				OriginDeviceID: id.DeviceID(),
-				MIME:           mime,
-				SHA256:         hash,
+			onLAN := lanClient != nil && lanClient.Ready()
+			limit := linux.ExtractCap(onLAN, maxClipN.Load(), int64(settingsHub.LANMaxClipBytes()))
+			clip, body, err := linux.BuildOutgoingClipboard(id.DeviceID(), msg, limit, settingsHub.ClipKinds())
+			if errors.Is(err, linux.ErrClipboardSkipped) {
+				return
 			}
-			if strings.HasPrefix(mime, "text/") {
-				clip.Text = text
-			} else {
-				clip.DataB64 = base64.StdEncoding.EncodeToString(rawBytes)
+			if err != nil {
+				logger.Warn("clipboard not packed", "err", err)
+				return
 			}
-			err := client.SendPayload(&protocol.Payload{
-				Type:      protocol.MsgTypeClipboard,
-				Timestamp: time.Now().Unix(),
-				Clipboard: clip,
-			})
+			if guard.ShouldIgnoreLocalChange(clip.SHA256) || alreadySent(clip.SHA256) {
+				return
+			}
+			err = clipSvc.Publish(id.DeviceID(), clip, body, onLAN, maxClipN.Load(), int64(settingsHub.LANMaxClipBytes()), settingsHub.MarkTransient(), sendToMac)
 			if err != nil {
 				logger.Debug("clipboard not sent (peer offline or session pending)", "err", err)
 			} else {
-				logger.Info("sent clipboard to Mac", "mime", mime, "bytes", len(rawBytes))
+				rememberSentHash(clip.SHA256)
+				logger.Info("sent clipboard to Mac", "mime", clip.MIME, "bytes", len(body), "lan", onLAN)
 			}
+		case "history_list":
+			query := msg.Query
+			limit := msg.Limit
+			offset := msg.Offset
+			go func() {
+				result := historyBroker.List(query, limit, offset, lastPeerOnline.Load(), sendToMac)
+				if ipc == nil {
+					return
+				}
+				ipc.Broadcast(linux.IPCMessage{
+					Type:  "history_list_resp",
+					Items: result.Items,
+					Error: result.Error,
+				})
+			}()
+		case "history_action":
+			action := msg.Action
+			entryID := msg.ID
+			go func() {
+				result := historyBroker.Action(action, entryID, lastPeerOnline.Load(), sendToMac)
+				if ipc == nil {
+					return
+				}
+				ok := result.OK
+				ipc.Broadcast(linux.IPCMessage{
+					Type:  "history_action_resp",
+					OK:    &ok,
+					Error: result.Error,
+					ID:    entryID,
+				})
+			}()
 		}
 	})
 
@@ -664,8 +749,11 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 		}
 	}()
 
-	client, err = linux.NewBridgeClient(cfg, id, logger, func(p *protocol.Payload) {
+	handleRemote = func(p *protocol.Payload, body []byte, viaLAN bool) {
 		switch p.Type {
+		case protocol.MsgTypeHistoryListResp, protocol.MsgTypeHistoryActionResp:
+			historyBroker.Deliver(p)
+			return
 		case protocol.MsgTypeDoNotDisturb:
 			if p.DND != nil {
 				logger.Info("dnd state from Mac", "enabled", p.DND.Enabled)
@@ -684,12 +772,52 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 			if updated.MaxClipBytes > 0 {
 				maxClipN.Store(int64(updated.MaxClipBytes))
 			}
+			if clipSvc != nil {
+				clipSvc.SetMaxBytes(linux.ExtractCap(lanClient != nil && lanClient.Ready(), maxClipN.Load(), int64(updated.LANClipLimit())))
+			}
+			if lanClient != nil && !updated.LANDirectEnabledValue() {
+				lanClient.SetRoute(false, protocol.LANEndpoints{})
+			}
 			reconcileFocus()
 			broadcastConfig()
 			if rulesWaiting.CompareAndSwap(true, false) {
 				reportRules(true, "")
 			}
 			logger.Info("applied rules from Mac", "patterns", len(updated.OTPPatterns))
+			return
+		case protocol.MsgTypeLANEndpoints:
+			if p.LAN == nil || lanClient == nil {
+				return
+			}
+			lanClient.SetRoute(settingsHub.LANDirectEnabled(), *p.LAN)
+			return
+		case protocol.MsgTypeClipOffer:
+			if !effectiveClip() || p.ClipOffer == nil || p.ClipOffer.OriginDeviceID == id.DeviceID() || clipSvc == nil {
+				return
+			}
+			clearSentHash()
+			view := clipSvc.TakeOffer(*p.ClipOffer)
+			if ipc != nil {
+				ipc.Broadcast(linux.IPCMessage{Type: "set_clip_offer", Offer: &view})
+			}
+			logger.Info("received clipboard offer", "id", p.ClipOffer.OfferID, "bytes", p.ClipOffer.Size)
+			return
+		case protocol.MsgTypeClipPull:
+			if p.ClipPull == nil || clipSvc == nil || sendToMac == nil {
+				return
+			}
+			offerID := p.ClipPull.OfferID
+			go clipSvc.Serve(offerID, sendToMac)
+			return
+		case protocol.MsgTypeClipChunk:
+			if clipSvc != nil {
+				clipSvc.AcceptChunk(p.ClipChunk, body)
+			}
+			return
+		case protocol.MsgTypeClipPullErr:
+			if clipSvc != nil {
+				clipSvc.AcceptPullErr(p.ClipPullErr)
+			}
 			return
 		case protocol.MsgTypeClipboard:
 			origin := ""
@@ -700,28 +828,27 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 				logger.Debug("ignored clipboard", "enabled", effectiveClip(), "origin", origin)
 				return
 			}
-			var rawBytes []byte
-			if strings.HasPrefix(p.Clipboard.MIME, "text/") {
-				rawBytes = []byte(p.Clipboard.Text)
-			} else if p.Clipboard.DataB64 != "" {
-				b, err := base64.StdEncoding.DecodeString(p.Clipboard.DataB64)
-				if err != nil {
-					return
-				}
-				rawBytes = b
+			clearSentHash()
+			capBytes := maxClipN.Load()
+			if viaLAN {
+				capBytes = int64(settingsHub.LANMaxClipBytes())
 			}
-			if len(rawBytes) == 0 || len(rawBytes) > int(maxClipN.Load()) {
+			out, err := linux.PresentIncomingClipboard(p.Clipboard, body, capBytes, settingsHub.ClipKinds())
+			if errors.Is(err, linux.ErrClipboardSkipped) {
 				return
 			}
-			hash := protocol.SHA256Hex(rawBytes)
-			guard.MarkInjected(hash)
-			ipc.Broadcast(linux.IPCMessage{
-				Type:    "set_clip",
-				MIME:    p.Clipboard.MIME,
-				Text:    p.Clipboard.Text,
-				DataB64: base64.StdEncoding.EncodeToString(rawBytes),
-			})
-			logger.Info("applied clipboard from Mac", "mime", p.Clipboard.MIME, "bytes", len(rawBytes))
+			if err != nil {
+				logger.Warn("clipboard from Mac dropped", "err", err)
+				return
+			}
+			if out.Text != "" {
+				guard.MarkInjected(protocol.SHA256Hex([]byte(out.Text)))
+			}
+			if p.Clipboard.SHA256 != "" {
+				guard.MarkInjected(p.Clipboard.SHA256)
+			}
+			ipc.Broadcast(out)
+			logger.Info("applied clipboard from Mac", "mime", p.Clipboard.MIME, "bytes", len(body))
 
 		case protocol.MsgTypeSMS:
 			if p.SMS != nil && effectiveSMS() {
@@ -737,7 +864,15 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 				notifier.NotifyCall(p.Call)
 			}
 		}
+	}
+	client, err = linux.NewBridgeClient(cfg, id, logger, func(p *protocol.Payload, body []byte) {
+		if handleRemote != nil {
+			handleRemote(p, body, false)
+		}
 	}, func(connected, peerOnline bool) {
+		if !connected {
+			clearSentHash()
+		}
 		lastConnected.Store(connected)
 		lastPeerOnline.Store(peerOnline)
 		broadcastStatus()

@@ -258,4 +258,53 @@ public final class SessionCipher: @unchecked Sendable {
         lastRecvSeq = seq
         return plaintext
     }
+
+    /// 与 seal 使用同一套 nonce 和 AAD，但密文放进二进制帧，不再做 Base64。
+    public func sealBinary(_ plaintext: Data, to: String?, deviceID: String?) throws -> Data {
+        lock.lock()
+        sendSeq += 1
+        let seq = sendSeq
+        let dir = sendDir
+        lock.unlock()
+
+        let nonce = try KeyDerivation.buildNonce(seq: seq)
+        let aad = KeyDerivation.buildAAD(sessionID: sessionID, dir: dir, seq: seq)
+        let box = try ChaChaPoly.seal(plaintext, using: sendKey, nonce: nonce, authenticating: aad)
+        var combined = Data(capacity: box.ciphertext.count + box.tag.count)
+        combined.append(box.ciphertext)
+        combined.append(box.tag)
+        let header = BinaryFrame.RouteHeader(
+            to: (to?.isEmpty == false) ? to : nil,
+            device_id: (deviceID?.isEmpty == false) ? deviceID : nil,
+            session_id: sessionID,
+            dir: dir,
+            seq: seq
+        )
+        return try BinaryFrame.encode(header: header, ciphertext: combined)
+    }
+
+    public func openBinary(_ frame: Data) throws -> Data {
+        let (header, combined) = try BinaryFrame.decode(frame)
+        guard header.session_id == sessionID else { throw CryptoEngineError.sessionMismatch }
+        guard header.dir == recvDir else { throw CryptoEngineError.directionInvalid }
+        guard header.seq > 0, combined.count >= 16 else { throw CryptoEngineError.replayDetected }
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard header.seq > lastRecvSeq else { throw CryptoEngineError.replayDetected }
+
+        let ct = combined.prefix(combined.count - 16)
+        let tag = combined.suffix(16)
+        let nonce = try KeyDerivation.buildNonce(seq: header.seq)
+        let aad = KeyDerivation.buildAAD(sessionID: sessionID, dir: recvDir, seq: header.seq)
+        let box = try ChaChaPoly.SealedBox(nonce: nonce, ciphertext: ct, tag: tag)
+        let plaintext: Data
+        do {
+            plaintext = try ChaChaPoly.open(box, using: recvKey, authenticating: aad)
+        } catch {
+            throw CryptoEngineError.decryptFailed
+        }
+        lastRecvSeq = header.seq
+        return plaintext
+    }
 }
