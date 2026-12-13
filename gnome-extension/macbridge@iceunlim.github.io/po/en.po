@@ -73,6 +73,30 @@ msgstr "Route: Relay"
 msgid "gnome.prefs.title"
 msgstr "Settings"
 
+msgid "gnome.prefs.connection"
+msgstr "Connection"
+
+msgid "gnome.prefs.lan_group"
+msgstr "LAN devices"
+
+msgid "gnome.prefs.lan_peer"
+msgstr "Manual address"
+
+msgid "gnome.prefs.lan_peer_sub"
+msgstr "If the Mac does not appear, enter IP:port, for example 192.168.1.10:51234"
+
+msgid "gnome.prefs.lan_peer_invalid"
+msgstr "Enter IP:port, for example 192.168.1.10:51234"
+
+msgid "gnome.prefs.relay_group"
+msgstr "Relay (optional)"
+
+msgid "gnome.prefs.relay_enabled"
+msgstr "Enable relay"
+
+msgid "gnome.prefs.relay_enabled_sub"
+msgstr "Turn this on across networks or when the LAN is isolated. It is only a fallback."
+
 msgid "gnome.prefs.server"
 msgstr "Relay address"
 
@@ -207,3 +231,27 @@ msgstr "Pin"
 
 msgid "gnome.history_delete"
 msgstr "Delete"
+
+msgid "gnome.prefs.scan"
+msgstr "Scan"
+
+msgid "gnome.prefs.pair"
+msgstr "Pair"
+
+msgid "gnome.prefs.remove"
+msgstr "Remove"
+
+msgid "gnome.prefs.paired"
+msgstr "Paired"
+
+msgid "gnome.prefs.pair_code"
+msgstr "Safety code: %s — tap Allow Pairing on the Mac"
+
+msgid "gnome.prefs.pair_rejected"
+msgstr "The Mac rejected pairing"
+
+msgid "gnome.prefs.pair_failed"
+msgstr "Pairing failed: %s"
+
+msgid "gnome.prefs.pair_ok"
+msgstr "Paired with \"%s\""

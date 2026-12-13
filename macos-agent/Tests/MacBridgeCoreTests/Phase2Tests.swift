@@ -34,9 +34,13 @@ import Testing
     #expect(ClipPlan.decide(size: relay, onLAN: false, relayCap: relay, lanCap: lan) == .eager)
     #expect(ClipPlan.decide(size: relay + 1, onLAN: false, relayCap: relay, lanCap: lan) == .drop)
     #expect(ClipPlan.decide(size: lan, onLAN: true, relayCap: relay, lanCap: lan) == .eager)
-    #expect(ClipPlan.decide(size: lan + 1, onLAN: true, relayCap: relay, lanCap: lan) == .offer)
-    #expect(ClipPlan.decide(size: 512 * 1024 * 1024, onLAN: true, relayCap: relay, lanCap: lan) == .offer)
+    #expect(ClipPlan.decide(size: lan + 1, onLAN: true, relayCap: relay, lanCap: lan) == .drop)
+    let frame = ProtocolConst.maxLANFrameBytes - 1024 * 1024
+    #expect(ClipPlan.decide(size: frame, onLAN: true, relayCap: relay, lanCap: 80 * 1024 * 1024) == .eager)
+    #expect(ClipPlan.decide(size: frame + 1, onLAN: true, relayCap: relay, lanCap: 80 * 1024 * 1024) == .drop)
     #expect(ClipPlan.decide(size: 0, onLAN: true, relayCap: relay, lanCap: lan) == .drop)
+    #expect(ClipPlan.extractCap(onLAN: false, relayCap: 1024, lanCap: 4096) == 1024)
+    #expect(ClipPlan.extractCap(onLAN: true, relayCap: 1024, lanCap: 4096) == 4096)
 }
 
 @Test func routerSendsEachDeviceOnce() {
@@ -88,119 +92,6 @@ private final class DeliveryRecorder: @unchecked Sendable {
     }
 }
 
-@Test func offerStoreKeepsThreeAndDropsExpired() throws {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let start = Date(timeIntervalSince1970: 1_700_000_000)
-    let clock = LockedDate(start)
-    let store = OfferStore(directory: dir, now: { clock.get() }, ttl: 60, keep: 3)
-    func put(_ id: String) throws {
-        try store.put(offer: ClipOffer(
-            offer_id: id,
-            origin_device_id: "mac",
-            kind: ProtocolConst.clipKindText,
-            mime: ProtocolConst.mimeClipboardPlain,
-            size: 4,
-            sha256: "x",
-            transient: false,
-            expires_at: Int64(clock.get().addingTimeInterval(60).timeIntervalSince1970)
-        ), body: Data(id.utf8))
-    }
-    try put("a")
-    try put("b")
-    try put("c")
-    try put("d")
-    #expect(throws: OfferStoreError.missing) {
-        try store.stream(id: "a") { _, _, _, _ in }
-    }
-    var got = Data()
-    try store.stream(id: "d") { _, chunk, _, _ in got.append(chunk) }
-    #expect(got == Data("d".utf8))
-    clock.set(start.addingTimeInterval(120))
-    #expect(throws: OfferStoreError.missing) {
-        try store.stream(id: "d") { _, _, _, _ in }
-    }
-}
-
-@Test func offerStoreStreamsDiskBackedBodyInOrder() throws {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let store = OfferStore(directory: dir)
-    let size = ProtocolConst.lazyPullThreshold + 30
-    let body = Data(repeating: 0x3c, count: size)
-    try store.put(offer: ClipOffer(
-        offer_id: "big",
-        origin_device_id: "mac",
-        kind: ProtocolConst.clipKindImage,
-        mime: "image/png",
-        size: Int64(size),
-        sha256: "abc",
-        transient: true,
-        expires_at: Int64(Date().addingTimeInterval(60).timeIntervalSince1970)
-    ), body: body)
-    let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-    #expect(files.count == 1)
-    var got = Data()
-    var seqs: [UInt32] = []
-    var sawEOF = false
-    try store.stream(id: "big") { seq, chunk, eof, total in
-        #expect(total == Int64(size))
-        if !eof {
-            #expect(chunk.count == ProtocolConst.clipChunkSize)
-        }
-        seqs.append(seq)
-        got.append(chunk)
-        sawEOF = eof
-    }
-    #expect(got == body)
-    #expect(sawEOF)
-    #expect(seqs.first == 0)
-    #expect(seqs.count > 1)
-}
-
-@Test func offerPullerCompletesOnMainWhileChunksArriveInBackground() {
-    let puller = OfferPuller(maxBytes: { 8 * 1024 * 1024 }, timeout: 3)
-    let payload = Data(repeating: 0x5a, count: 150_000)
-    let offer = ClipOffer(
-        offer_id: "main-pull",
-        origin_device_id: "linux",
-        kind: ProtocolConst.clipKindText,
-        mime: ProtocolConst.mimeClipboardPlain,
-        size: Int64(payload.count),
-        sha256: KeyDerivation.sha256Hex(payload),
-        transient: false,
-        expires_at: Int64(Date().addingTimeInterval(60).timeIntervalSince1970)
-    )
-    let started = DispatchSemaphore(value: 0)
-    DispatchQueue.global(qos: .userInitiated).async {
-        started.wait()
-        Thread.sleep(forTimeInterval: 0.05)
-        var seq: UInt32 = 0
-        var offset = 0
-        while offset < payload.count {
-            let end = min(offset + ProtocolConst.clipChunkSize, payload.count)
-            let chunk = payload.subdata(in: offset..<end)
-            offset = end
-            puller.acceptChunk(
-                offerID: offer.offer_id,
-                seq: seq,
-                totalSize: Int64(payload.count),
-                eof: offset == payload.count,
-                body: chunk
-            )
-            seq += 1
-        }
-    }
-    let result = runOnMain {
-        puller.wait(for: offer) { started.signal() }
-    }
-    guard case .success(let data) = result else {
-        Issue.record("main-thread pull failed: \(result)")
-        return
-    }
-    #expect(data == payload)
-}
-
 @Test func lanAuthRejectsWrongPairAndStaleTimestamp() throws {
     let linux = IdentityKeyPair()
     let nonce = Data(repeating: 7, count: 32)
@@ -232,6 +123,7 @@ private final class DeliveryRecorder: @unchecked Sendable {
     let linux = IdentityKeyPair()
     let received = LockedData()
     let endpoints = LockedBox<LANEndpoints?>(nil)
+    let readyDevice = LockedBox("")
     let server = try LANServer(
         pairID: "pair-lan",
         identity: mac,
@@ -243,6 +135,7 @@ private final class DeliveryRecorder: @unchecked Sendable {
         }
     )
     server.setEndpointsHandler { endpoints.set($0) }
+    server.setSessionReadyHandler { readyDevice.set($0) }
     try server.start()
     defer { server.stop() }
     let port = try waitForPort(endpoints)
@@ -293,6 +186,8 @@ private final class DeliveryRecorder: @unchecked Sendable {
         Thread.sleep(forTimeInterval: 0.02)
     }
     #expect(server.hasSession(deviceID: linux.deviceID))
+    #expect(readyDevice.get() == linux.deviceID)
+    #expect(server.listeningPort() == port)
 
     try client.writeJSON(Envelope(op: ProtocolConst.opLANPing))
     let pong = try client.readJSON()
@@ -319,17 +214,192 @@ private final class DeliveryRecorder: @unchecked Sendable {
     #expect(reply == Data("m".utf8))
 }
 
-@Test func knownClipboardManagersAreMatchedByBundleID() {
-    let hits = ClipboardConflictDetector.matching(bundleIDs: ["com.apple.finder", "org.p0deje.Maccy"])
-    #expect(hits == ["org.p0deje.Maccy"])
-    #expect(ClipboardConflictDetector.matching(bundleIDs: ["com.apple.Safari"]).isEmpty)
+@Test func lanAdvertisedNameKeepsWholeCharactersWithin48Bytes() {
+    #expect(LANAdvertisedName(from: "  ") == "Mac")
+    #expect(LANAdvertisedName(from: String(repeating: "a", count: 60)).utf8.count == 48)
+    let han = String(repeating: "你", count: 17)
+    let clipped = LANAdvertisedName(from: han)
+    #expect(clipped.utf8.count == 48)
+    #expect(clipped == String(repeating: "你", count: 16))
 }
 
-private func runOnMain<T>(_ body: () -> T) -> T {
-    if Thread.isMainThread {
-        return body()
+@Test func lanServerPairsAfterTheUserAllowsAndThenAcceptsTheSession() throws {
+    let mac = IdentityKeyPair()
+    let linux = IdentityKeyPair()
+    let seen = LockedBox(LANPairRequest(deviceID: "", pairID: "", peerPub: "", peerName: "", fingerprint: ""))
+    let server = try LANServer(pairID: "default", identity: mac, pinnedLinuxKeys: [], onPayload: { _, _, _ in })
+    server.setPairRequestHandler { request, respond in
+        seen.set(request)
+        try? server.updatePinnedKeys([linux.publicBase64])
+        respond(true)
     }
-    return DispatchQueue.main.sync(execute: body)
+    try server.start()
+    defer { server.stop() }
+    let port = try waitForListeningPort(server)
+    let client = NWTestClient(host: "127.0.0.1", port: port)
+    try client.connect()
+    let challenge = try client.readJSON()
+    let nonce = try #require(Data(base64Encoded: challenge.nonce ?? ""))
+    let ts = Int64(Date().timeIntervalSince1970)
+    try client.writeJSON(Envelope(
+        op: ProtocolConst.opPairRequest,
+        pair_id: "default",
+        device_id: linux.deviceID,
+        ts: ts,
+        sig: try linux.signPairRequest(nonce: nonce),
+        peer_pub: linux.publicBase64,
+        peer_name: "fedora-thinkpad"
+    ))
+    let pending = try client.readJSON()
+    #expect(pending.op == ProtocolConst.opPairPending)
+    #expect(pending.device_id == mac.deviceID)
+    #expect(pending.peer_pub == mac.publicBase64)
+    try IdentityKeyPair.verifyPairPending(
+        pub: mac.publicKey,
+        nonce: nonce,
+        linuxDeviceID: linux.deviceID,
+        sigBase64: try #require(pending.sig)
+    )
+    let response = try client.readJSON()
+    #expect(response.approved == true)
+    let request = seen.get()
+    #expect(request.peerName == "fedora-thinkpad")
+    #expect(request.fingerprint == IdentityKeyPair.pairFingerprint(
+        pubA: mac.publicKey.rawRepresentation,
+        pubB: linux.publicKey.rawRepresentation
+    ))
+
+    let again = NWTestClient(host: "127.0.0.1", port: port)
+    try again.connect()
+    let nextChallenge = try again.readJSON()
+    let nextNonce = try #require(Data(base64Encoded: nextChallenge.nonce ?? ""))
+    let authTS = Int64(Date().timeIntervalSince1970)
+    try again.writeJSON(Envelope(
+        op: ProtocolConst.opAuthResponse,
+        pair_id: "default",
+        device_id: linux.deviceID,
+        ts: authTS,
+        sig: try linux.signAuthChallenge(nonce: nextNonce, pairID: "default", ts: authTS)
+    ))
+    let ok = try again.readJSON()
+    #expect(ok.op == ProtocolConst.opAuthOK)
+}
+
+@Test func lanServerRejectsPairingAndTimesOut() throws {
+    let mac = IdentityKeyPair()
+    let linux = IdentityKeyPair()
+    let server = try LANServer(pairID: "default", identity: mac, pinnedLinuxKeys: [], onPayload: { _, _, _ in })
+    server.setPairRequestHandler { _, respond in
+        respond(false)
+    }
+    try server.start()
+    defer { server.stop() }
+    let port = try waitForListeningPort(server)
+    let client = NWTestClient(host: "127.0.0.1", port: port)
+    try client.connect()
+    let challenge = try client.readJSON()
+    let nonce = try #require(Data(base64Encoded: challenge.nonce ?? ""))
+    try client.writeJSON(Envelope(
+        op: ProtocolConst.opPairRequest,
+        device_id: linux.deviceID,
+        ts: Int64(Date().timeIntervalSince1970),
+        sig: try linux.signPairRequest(nonce: nonce),
+        peer_pub: linux.publicBase64,
+        peer_name: "laptop"
+    ))
+    _ = try client.readJSON()
+    let response = try client.readJSON()
+    #expect(response.approved == false)
+    #expect(response.error_msg == "rejected")
+
+    server.pairTimeout = 0.3
+    server.setPairRequestHandler { _, _ in }
+    let slow = NWTestClient(host: "127.0.0.1", port: port)
+    try slow.connect()
+    let slowChallenge = try slow.readJSON()
+    let slowNonce = try #require(Data(base64Encoded: slowChallenge.nonce ?? ""))
+    try slow.writeJSON(Envelope(
+        op: ProtocolConst.opPairRequest,
+        device_id: linux.deviceID,
+        ts: Int64(Date().timeIntervalSince1970),
+        sig: try linux.signPairRequest(nonce: slowNonce),
+        peer_pub: linux.publicBase64,
+        peer_name: "laptop"
+    ))
+    _ = try slow.readJSON()
+    let timed = try slow.readJSON()
+    #expect(timed.approved == false)
+    #expect(timed.error_msg == "rejected")
+}
+
+@Test func updatingPinnedKeysDropsOnlyTheRemovedSession() throws {
+    let mac = IdentityKeyPair()
+    let linux = IdentityKeyPair()
+    let other = IdentityKeyPair()
+    let server = try LANServer(pairID: "pair-lan", identity: mac, pinnedLinuxKeys: [linux.publicBase64], onPayload: { _, _, _ in })
+    try server.start()
+    defer { server.stop() }
+    let port = try waitForListeningPort(server)
+    let client = NWTestClient(host: "127.0.0.1", port: port)
+    try client.connect()
+    let challenge = try client.readJSON()
+    let nonce = try #require(Data(base64Encoded: challenge.nonce ?? ""))
+    let ts = Int64(Date().timeIntervalSince1970)
+    try client.writeJSON(Envelope(
+        op: ProtocolConst.opAuthResponse,
+        pair_id: "pair-lan",
+        device_id: linux.deviceID,
+        ts: ts,
+        sig: try linux.signAuthChallenge(nonce: nonce, pairID: "pair-lan", ts: ts)
+    ))
+    let ok = try client.readJSON()
+    let hello = try client.readJSON()
+    #expect(ok.op == ProtocolConst.opAuthOK)
+    #expect(hello.op == ProtocolConst.opE2EEHello)
+    let sessionID = try #require(hello.session_id)
+    let ek = Curve25519.KeyAgreement.PrivateKey()
+    try client.writeJSON(Envelope(
+        op: ProtocolConst.opE2EEHelloAck,
+        device_id: linux.deviceID,
+        role: ProtocolConst.roleLinux,
+        sig: try linux.signHandshake(sessionID: sessionID, role: ProtocolConst.roleLinux, ekPub: ek.publicKey.rawRepresentation),
+        session_id: sessionID,
+        ek_pub: ek.publicKey.rawRepresentation.base64EncodedString()
+    ))
+    let deadline = Date().addingTimeInterval(2)
+    while !server.hasSession(deviceID: linux.deviceID), Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+    #expect(server.hasSession(deviceID: linux.deviceID))
+    try server.updatePinnedKeys([linux.publicBase64, other.publicBase64])
+    #expect(server.hasSession(deviceID: linux.deviceID))
+    try server.updatePinnedKeys([other.publicBase64])
+    #expect(!server.hasSession(deviceID: linux.deviceID))
+}
+
+@Test func lanServerUsesFixedPort() throws {
+    let mac = IdentityKeyPair()
+    let linux = IdentityKeyPair()
+    let scout = try LANServer(
+        pairID: "pair-lan",
+        identity: mac,
+        pinnedLinuxKeys: [linux.publicBase64],
+        onPayload: { _, _, _ in }
+    )
+    try scout.start()
+    let reserved = try waitForListeningPort(scout)
+    scout.stop()
+    let server = try LANServer(
+        pairID: "pair-lan",
+        identity: mac,
+        pinnedLinuxKeys: [linux.publicBase64],
+        fixedPort: reserved,
+        onPayload: { _, _, _ in }
+    )
+    try server.start()
+    defer { server.stop() }
+    let bound = try waitForListeningPort(server)
+    #expect(bound == reserved)
 }
 
 private func waitForPort(_ box: LockedBox<LANEndpoints?>) throws -> UInt16 {
@@ -341,6 +411,17 @@ private func waitForPort(_ box: LockedBox<LANEndpoints?>) throws -> UInt16 {
         Thread.sleep(forTimeInterval: 0.02)
     }
     Issue.record("lan listener did not publish a port")
+    throw BinaryFrameError.failed
+}
+
+private func waitForListeningPort(_ server: LANServer) throws -> UInt16 {
+    let deadline = Date().addingTimeInterval(3)
+    while Date() < deadline {
+        let port = server.listeningPort()
+        if port > 0 { return port }
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+    Issue.record("lan listener did not report a port")
     throw BinaryFrameError.failed
 }
 
@@ -356,22 +437,6 @@ private final class LockedFlag: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return value
-    }
-}
-
-private final class LockedDate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Date
-    init(_ value: Date) { self.value = value }
-    func get() -> Date {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
-    }
-    func set(_ value: Date) {
-        lock.lock()
-        self.value = value
-        lock.unlock()
     }
 }
 

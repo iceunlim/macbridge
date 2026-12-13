@@ -25,21 +25,21 @@ const IPCInlineLimit = 256 * 1024
 
 // IPCMessage 是 Linux 守护进程与 GNOME Shell 扩展之间 NDJSON 本地通信的协议帧。
 type IPCMessage struct {
-	Type             string                    `json:"type"` // clip_changed | set_clip | set_clip_offer | pull_offer | offer_ready | status | control | config | config_update | rules_result
+	Type             string                    `json:"type"` // clip_changed | set_clip | status | control | config | config_update | rules_result
 	MIME             string                    `json:"mime,omitempty"`
 	DataB64          string                    `json:"data_b64,omitempty"`
 	Text             string                    `json:"text,omitempty"`
 	FilePath         string                    `json:"file_path,omitempty"`
 	TextFallback     string                    `json:"text_fallback,omitempty"`
 	FileNames        []string                  `json:"file_names,omitempty"`
-	OfferID          string                    `json:"offer_id,omitempty"`
-	Offer            *ClipOfferView            `json:"offer,omitempty"`
 	Error            string                    `json:"error,omitempty"`
 	Transport        string                    `json:"transport,omitempty"`
 	Action           string                    `json:"action,omitempty"`
 	Connected        bool                      `json:"connected,omitempty"`
 	PeerOnline       bool                      `json:"peer_online,omitempty"`
 	RelayURL         string                    `json:"relay_url,omitempty"`
+	RelayEnabled     *bool                     `json:"relay_enabled,omitempty"`
+	LANPeerAddr      *string                   `json:"lan_peer_addr,omitempty"`
 	SyncClipboard    *bool                     `json:"sync_clipboard,omitempty"`
 	SyncSMS          *bool                     `json:"sync_sms,omitempty"`
 	SyncCalls        *bool                     `json:"sync_calls,omitempty"`
@@ -56,17 +56,15 @@ type IPCMessage struct {
 	ID               string                    `json:"id,omitempty"`
 	OK               *bool                     `json:"ok,omitempty"`
 	Items            []protocol.HistorySummary `json:"items,omitempty"`
-}
-
-// ClipOfferView 是发给 GNOME 扩展的懒拉取元数据，不含正文。
-type ClipOfferView struct {
-	OfferID      string   `json:"offer_id"`
-	Kind         string   `json:"kind"`
-	MIME         string   `json:"mime"`
-	Size         int64    `json:"size"`
-	FileNames    []string `json:"file_names,omitempty"`
-	TextFallback string   `json:"text_fallback,omitempty"`
-	Transient    bool     `json:"transient"`
+	DiscoveredPeers  []DiscoveredPeer          `json:"discovered_peers,omitempty"`
+	TrustedPeers     []TrustedPeer             `json:"trusted_peers,omitempty"`
+	ConnectedIDs     []string                  `json:"connected_ids,omitempty"`
+	Host             string                    `json:"host,omitempty"`
+	Port             int                       `json:"port,omitempty"`
+	DeviceID         string                    `json:"device_id,omitempty"`
+	PairState        string                    `json:"pair_state,omitempty"`
+	PairCode         string                    `json:"pair_code,omitempty"`
+	PeerName         string                    `json:"peer_name,omitempty"`
 }
 
 // IPCServer 管理本地 Unix Domain Socket（0600），服务 GNOME Shell 剪贴板扩展。
@@ -80,7 +78,7 @@ type IPCServer struct {
 	lastStatus IPCMessage
 	lastConfig *IPCMessage
 	lastUpdate *IPCMessage
-	lastOffer  *IPCMessage
+	lastLAN    *IPCMessage
 }
 
 func DefaultSocketPath() string {
@@ -159,7 +157,7 @@ func (s *IPCServer) handleConn(ctx context.Context, conn net.Conn) {
 	status := s.lastStatus
 	config := s.lastConfig
 	update := s.lastUpdate
-	offer := s.lastOffer
+	lan := s.lastLAN
 	s.mu.Unlock()
 
 	s.logger.Info("GNOME extension connected to local IPC")
@@ -170,8 +168,8 @@ func (s *IPCServer) handleConn(ctx context.Context, conn net.Conn) {
 	if update != nil {
 		_ = writeIPC(conn, *update)
 	}
-	if offer != nil {
-		_ = writeIPC(conn, *offer)
+	if lan != nil {
+		_ = writeIPC(conn, *lan)
 	}
 
 	go func() {
@@ -211,12 +209,8 @@ func (s *IPCServer) Broadcast(msg IPCMessage) {
 	if msg.Type == "update_status" {
 		s.lastUpdate = &msg
 	}
-	if msg.Type == "set_clip_offer" {
-		cp := msg
-		s.lastOffer = &cp
-	}
-	if msg.Type == "set_clip" {
-		s.lastOffer = nil
+	if msg.Type == "lan_peers" {
+		s.lastLAN = &msg
 	}
 	conns := make([]net.Conn, 0, len(s.clients))
 	for c := range s.clients {

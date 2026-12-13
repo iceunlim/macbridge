@@ -143,9 +143,9 @@ type tarItem struct {
 }
 
 // PackClipboardFiles 把本地文件打成相对路径的 tar。sha256 用条目内容而不是 tar 头，避免两端打包差异。
-// maxBytes 为 NoClipLimit（负数）时不设总大小上限；为 0 时使用中继默认上限。
+// maxBytes 非正数时使用中继默认上限。
 func PackClipboardFiles(paths []string, maxBytes int64) (tarBytes []byte, names []string, sum string, err error) {
-	if maxBytes == 0 {
+	if maxBytes <= 0 {
 		maxBytes = protocol.MaxClipboardBytes
 	}
 	bounded := maxBytes > 0
@@ -182,11 +182,10 @@ func PackClipboardFiles(paths []string, maxBytes int64) (tarBytes []byte, names 
 		seenName[base] = struct{}{}
 		names = append(names, base)
 		if fi.IsDir() {
-			budget := int64(protocol.NoClipLimit)
-			if bounded {
-				budget = maxBytes - total
+			if maxBytes-total < 0 {
+				return nil, nil, "", ErrClipboardTooLarge
 			}
-			collected, n, err := collectDir(src, base, budget)
+			collected, n, err := collectDir(src, base, maxBytes-total)
 			if err != nil {
 				return nil, nil, "", err
 			}
@@ -359,9 +358,9 @@ func canonicalFileHash(items []tarItem) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// ExtractClipboardTar 把 tar 解到 dest。拒绝绝对路径、.. 和符号链接。maxBytes 为负数时不设大小上限。
+// ExtractClipboardTar 把 tar 解到 dest。拒绝绝对路径、.. 和符号链接。maxBytes 非正数时使用中继默认上限。
 func ExtractClipboardTar(tarBytes []byte, dest string, maxBytes int64) ([]tarItem, error) {
-	if maxBytes == 0 {
+	if maxBytes <= 0 {
 		maxBytes = protocol.MaxClipboardBytes
 	}
 	bounded := maxBytes > 0

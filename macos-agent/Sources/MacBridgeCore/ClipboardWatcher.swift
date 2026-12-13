@@ -123,7 +123,8 @@ public final class ClipboardWatcher: @unchecked Sendable {
         sha256: String = ""
     ) -> Bool {
         guard !rawBytes.isEmpty else { return false }
-        if mime != ProtocolConst.mimeClipboardFiles, rawBytes.count > maxBytes { return false }
+        let limit = byteLimit()
+        if mime != ProtocolConst.mimeClipboardFiles, rawBytes.count > limit { return false }
         if mime == ProtocolConst.mimeClipboardFiles, rawBytes.count > ProtocolConst.maxDecompressedBytes { return false }
         guard kindEnabled(mime) else { return false }
         if !sha256.isEmpty, mime != ProtocolConst.mimeClipboardFiles, KeyDerivation.sha256Hex(rawBytes) != sha256 {
@@ -131,7 +132,7 @@ public final class ClipboardWatcher: @unchecked Sendable {
         }
         let fileURLs: [URL]?
         if mime == ProtocolConst.mimeClipboardFiles {
-            guard let urls = try? ClipboardFiles.materialize(tar: rawBytes, maxBytes: maxBytes, expectedSHA256: sha256),
+            guard let urls = try? ClipboardFiles.materialize(tar: rawBytes, maxBytes: limit, expectedSHA256: sha256),
                   !urls.isEmpty else {
                 return false
             }
@@ -192,76 +193,6 @@ public final class ClipboardWatcher: @unchecked Sendable {
             return write()
         }
         return DispatchQueue.main.sync(execute: write)
-    }
-
-    /// 登记一个懒加载剪贴板项。正文要等真正粘贴时才通过 pull 取回。
-    /// 多个文件只能在一个 NSPasteboardItem 上承诺一个 public.file-url，因此拉取后把第一个文件的 URL 交给当前请求。
-    /// 其余文件会一并解到缓存目录，但不在这次提供数据时改写剪贴板，避免再次触发同步。
-    /// onPulled 只在校验通过的正文取回后调用一次，不会为了历史主动拉取。
-    @discardableResult
-    public func applyRemoteOffer(
-        _ offer: ClipOffer,
-        markTransient: Bool,
-        pull: @escaping @Sendable (String) -> Result<Data, Error>,
-        onPulled: (@Sendable (ClipOffer, Data) -> Void)? = nil
-    ) -> Bool {
-        guard kindEnabled(offer.mime) || offer.kind == ProtocolConst.clipKindFiles else { return false }
-        let write = { self.writeOffer(offer, markTransient: markTransient, pull: pull, onPulled: onPulled) }
-        if Thread.isMainThread {
-            return write()
-        }
-        return DispatchQueue.main.sync(execute: write)
-    }
-
-    private func writeOffer(
-        _ offer: ClipOffer,
-        markTransient: Bool,
-        pull: @escaping @Sendable (String) -> Result<Data, Error>,
-        onPulled: (@Sendable (ClipOffer, Data) -> Void)?
-    ) -> Bool {
-        let provider = LazyPasteboardProvider(offer: offer, offeredAt: Date(), pull: pull, onPulled: onPulled)
-        let types = pasteboardTypes(for: offer)
-        guard !types.isEmpty else { return false }
-        let count = offer.kind == ProtocolConst.clipKindFiles ? max(1, offer.file_names?.count ?? 1) : 1
-        var items: [NSPasteboardItem] = []
-        for idx in 0..<count {
-            let item = NSPasteboardItem()
-            if markTransient {
-                item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-            }
-            provider.register(item: item, fileIndex: idx)
-            item.setDataProvider(provider, forTypes: types)
-            items.append(item)
-        }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        guard pb.writeObjects(items) else { return false }
-        lock.lock()
-        lastChangeCount = pb.changeCount
-        if !offer.sha256.isEmpty {
-            injected.remember([offer.sha256], now: Date())
-        }
-        lock.unlock()
-        return true
-    }
-
-    private func pasteboardTypes(for offer: ClipOffer) -> [NSPasteboard.PasteboardType] {
-        switch offer.kind {
-        case ProtocolConst.clipKindFiles:
-            return [.fileURL]
-        case ProtocolConst.clipKindRTF:
-            var types: [NSPasteboard.PasteboardType] = [.html]
-            if let fallback = offer.text_fallback, !fallback.isEmpty {
-                types.append(.string)
-            }
-            return types
-        case ProtocolConst.clipKindImage:
-            return [.png]
-        case ProtocolConst.clipKindText:
-            return [.string]
-        default:
-            return []
-        }
     }
 
     private func kindEnabled(_ mime: String) -> Bool {
@@ -601,86 +532,6 @@ public enum LocalClipboardWrite {
             return true
         }
         return false
-    }
-}
-
-/// 懒加载提供方。provideDataForType 在主线程执行，pull 会在这里阻塞，分片必须从后台队列送达。
-final class LazyPasteboardProvider: NSObject, NSPasteboardItemDataProvider {
-    private let offer: ClipOffer
-    private let offeredAt: Date
-    private let pull: @Sendable (String) -> Result<Data, Error>
-    private let onPulled: (@Sendable (ClipOffer, Data) -> Void)?
-    private var cached: Result<Data, Error>?
-    private var cachedFileURLs: [URL]?
-    private var itemIndices: [ObjectIdentifier: Int] = [:]
-    private var warned = false
-    private var recorded = false
-
-    init(
-        offer: ClipOffer,
-        offeredAt: Date,
-        pull: @escaping @Sendable (String) -> Result<Data, Error>,
-        onPulled: (@Sendable (ClipOffer, Data) -> Void)? = nil
-    ) {
-        self.offer = offer
-        self.offeredAt = offeredAt
-        self.pull = pull
-        self.onPulled = onPulled
-    }
-
-    func register(item: NSPasteboardItem, fileIndex: Int) {
-        itemIndices[ObjectIdentifier(item)] = fileIndex
-    }
-
-    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
-        if !warned, Date().timeIntervalSince(offeredAt) < 0.5 {
-            warned = true
-            let hits = ClipboardConflictDetector.scanRunningApplications()
-            let list = hits.isEmpty ? "未发现已知剪贴板管理器" : hits.joined(separator: ", ")
-            fputs("剪贴板在提供后 500ms 内被读取，可能有剪贴板历史程序在自动拉取（\(list)）\n", stderr)
-        }
-        if cached == nil {
-            cached = pull(offer.offer_id)
-            if !recorded, case .success(let data) = cached {
-                recorded = true
-                // 文件类 offer 已在 OfferPuller 里做过规范化文件哈希校验，不直接比对 tar 字节哈希。
-                let isFiles = offer.kind == ProtocolConst.clipKindFiles || offer.mime == ProtocolConst.mimeClipboardFiles
-                let hashOK = isFiles || offer.sha256.isEmpty || KeyDerivation.sha256Hex(data) == offer.sha256
-                if hashOK {
-                    onPulled?(offer, data)
-                }
-            }
-        }
-        guard case .success(let data) = cached else { return }
-        switch type {
-        case .fileURL:
-            if cachedFileURLs == nil {
-                cachedFileURLs = try? ClipboardFiles.materialize(
-                    tar: data,
-                    maxBytes: max(Int(offer.size), data.count),
-                    expectedSHA256: offer.sha256
-                )
-            }
-            guard let urls = cachedFileURLs, !urls.isEmpty else { return }
-            let idx = itemIndices[ObjectIdentifier(item)] ?? 0
-            if idx < urls.count {
-                item.setString(urls[idx].absoluteString, forType: .fileURL)
-            }
-        case .html:
-            if let html = String(data: data, encoding: .utf8) {
-                item.setString(html, forType: .html)
-            }
-        case .string:
-            if offer.kind == ProtocolConst.clipKindRTF, let fallback = offer.text_fallback {
-                item.setString(fallback, forType: .string)
-            } else if let text = String(data: data, encoding: .utf8) {
-                item.setString(text, forType: .string)
-            }
-        case .png:
-            item.setData(data, forType: .png)
-        default:
-            item.setData(data, forType: type)
-        }
     }
 }
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +22,8 @@ import (
 // Sync* 为 nil 时默认开启；每个开关只决定本台 Linux 是否参与对应同步。
 type ClientConfig struct {
 	RelayURL         string `json:"relay_url"`
+	RelayEnabled     *bool  `json:"relay_enabled,omitempty"`
+	LANPeerAddr      string `json:"lan_peer_addr,omitempty"`
 	PairID           string `json:"pair_id"`
 	PeerPubB64       string `json:"peer_pub"`
 	AutoCopyOTP      bool   `json:"auto_copy_otp"`
@@ -30,6 +33,25 @@ type ClientConfig struct {
 	SyncCalls        *bool  `json:"sync_calls,omitempty"`
 	SyncFocus        *bool  `json:"sync_focus,omitempty"`
 	AutoCheckUpdates *bool  `json:"auto_check_updates,omitempty"`
+	// TrustedMacs 是这台 Linux 允许自动连接的 Mac。为空时仍回退到旧的 peer_pub。
+	TrustedMacs []TrustedPeer `json:"trusted_macs,omitempty"`
+}
+
+// TrustedPeer 是一台已配对 Mac。局域网发现到相同的设备号和配对号才连接。
+type TrustedPeer struct {
+	DeviceID   string `json:"device_id"`
+	PairID     string `json:"pair_id"`
+	Name       string `json:"name,omitempty"`
+	PubB64     string `json:"pub_b64"`
+	ManualAddr string `json:"manual_addr,omitempty"`
+}
+
+// RelaySyncEnabled 报告是否连接中继。显式开关优先；旧配置没写该字段时，有中继地址才启用。
+func (c ClientConfig) RelaySyncEnabled() bool {
+	if c.RelayEnabled != nil {
+		return *c.RelayEnabled
+	}
+	return strings.TrimSpace(c.RelayURL) != ""
 }
 
 func (c ClientConfig) AutoCheckUpdatesEnabled() bool {
@@ -50,6 +72,122 @@ func (c ClientConfig) CallsSyncEnabled() bool {
 
 func (c ClientConfig) FocusSyncEnabled() bool {
 	return c.SyncFocus == nil || *c.SyncFocus
+}
+
+// EffectiveTrustedMacs 返回当前生效的 Mac 白名单。
+// 新配置直接用 TrustedMacs。旧配置只有 peer_pub 时，从公钥推导设备号，合成一条记录。
+func (c ClientConfig) EffectiveTrustedMacs() []TrustedPeer {
+	if len(c.TrustedMacs) > 0 {
+		return c.TrustedMacs
+	}
+	pubB64 := strings.TrimSpace(c.PeerPubB64)
+	if pubB64 == "" {
+		return nil
+	}
+	pub, err := protocol.ParsePublicKeyBase64(pubB64)
+	if err != nil {
+		return nil
+	}
+	return []TrustedPeer{{
+		DeviceID:   protocol.DeviceIDFromPublicKey(pub),
+		PairID:     c.PairID,
+		PubB64:     pubB64,
+		ManualAddr: strings.TrimSpace(c.LANPeerAddr),
+	}}
+}
+
+// UpsertTrustedMac 把一台 Mac 写入白名单。白名单尚空时先纳入旧的 peer_pub，避免一配第二台就把原来的 Mac 丢掉。
+// 这是第一台 Mac 时，同步写入 peer_pub，让仍读取旧字段的中继路径可以工作。
+func (c *ClientConfig) UpsertTrustedMac(peer TrustedPeer) {
+	peer = normalizeTrustedPeer(peer)
+	if peer.DeviceID == "" || peer.PubB64 == "" {
+		return
+	}
+	first := strings.TrimSpace(c.PeerPubB64) == "" && len(c.TrustedMacs) == 0
+	macs := append([]TrustedPeer(nil), c.EffectiveTrustedMacs()...)
+	replaced := false
+	for i := range macs {
+		if macs[i].DeviceID != peer.DeviceID {
+			continue
+		}
+		if peer.Name != "" {
+			macs[i].Name = peer.Name
+		}
+		if peer.PairID != "" {
+			macs[i].PairID = peer.PairID
+		}
+		if peer.PubB64 != "" {
+			macs[i].PubB64 = peer.PubB64
+		}
+		if peer.ManualAddr != "" {
+			macs[i].ManualAddr = peer.ManualAddr
+		}
+		replaced = true
+		break
+	}
+	if !replaced {
+		macs = append(macs, peer)
+	}
+	c.TrustedMacs = macs
+	if strings.TrimSpace(c.PairID) == "" {
+		c.PairID = "default"
+	}
+	if first {
+		c.PeerPubB64 = macs[0].PubB64
+		if macs[0].PairID != "" {
+			c.PairID = macs[0].PairID
+		}
+	}
+}
+
+// RemoveTrustedMac 从白名单删除一台 Mac。删光之后清空 peer_pub，配置文件仍然合法。
+func (c *ClientConfig) RemoveTrustedMac(deviceID string) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return
+	}
+	macs := append([]TrustedPeer(nil), c.EffectiveTrustedMacs()...)
+	kept := make([]TrustedPeer, 0, len(macs))
+	found := false
+	for _, peer := range macs {
+		if peer.DeviceID == deviceID {
+			found = true
+			continue
+		}
+		kept = append(kept, peer)
+	}
+	if !found {
+		return
+	}
+	c.TrustedMacs = kept
+	removedPrimary := false
+	if pub, err := protocol.ParsePublicKeyBase64(c.PeerPubB64); err == nil && protocol.DeviceIDFromPublicKey(pub) == deviceID {
+		removedPrimary = true
+	}
+	if len(kept) == 0 {
+		c.PeerPubB64 = ""
+		return
+	}
+	if removedPrimary {
+		c.PeerPubB64 = kept[0].PubB64
+		if kept[0].PairID != "" {
+			c.PairID = kept[0].PairID
+		}
+	}
+}
+
+func normalizeTrustedPeer(peer TrustedPeer) TrustedPeer {
+	peer.DeviceID = strings.TrimSpace(peer.DeviceID)
+	peer.PairID = strings.TrimSpace(peer.PairID)
+	peer.Name = strings.TrimSpace(peer.Name)
+	peer.PubB64 = strings.TrimSpace(peer.PubB64)
+	peer.ManualAddr = strings.TrimSpace(peer.ManualAddr)
+	if peer.DeviceID == "" && peer.PubB64 != "" {
+		if pub, err := protocol.ParsePublicKeyBase64(peer.PubB64); err == nil {
+			peer.DeviceID = protocol.DeviceIDFromPublicKey(pub)
+		}
+	}
+	return peer
 }
 
 // wireMessage 是发往中继的一条 WebSocket 帧。控制消息是 JSON，业务载荷是二进制帧。

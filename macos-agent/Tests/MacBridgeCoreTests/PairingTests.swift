@@ -148,6 +148,87 @@ private func sampleConfig(peer: String) -> AgentConfig {
     }
 }
 
+@Test func lanOnlyPairingCodeKeepsRelayEmpty() throws {
+    let id = IdentityKeyPair()
+    let code = try PairBundle(
+        relay_url: "",
+        pair_id: "lan",
+        peer_role: ProtocolConst.roleMac,
+        peer_pub: id.publicBase64
+    ).encodePairingString()
+    let decoded = try PairBundle.decodePairingString(code)
+    #expect(decoded.relay_url.isEmpty)
+    #expect(decoded.pair_id == "lan")
+    #expect(throws: CryptoEngineError.invalidPairingCode) {
+        _ = try PairBundle(
+            relay_url: "http://relay.example/ws",
+            pair_id: "lan",
+            peer_role: ProtocolConst.roleMac,
+            peer_pub: id.publicBase64
+        ).encodePairingString()
+    }
+}
+
+@Test func legacyConfigInfersRelayFromURL() throws {
+    let withRelay = """
+    {"relay_url":"wss://relay.example/ws","pair_id":"p","peer_pub":"abc"}
+    """
+    let enabled = try JSONDecoder().decode(AgentConfig.self, from: Data(withRelay.utf8))
+    #expect(enabled.relay_enabled)
+    #expect(enabled.lan_port == 0)
+    #expect(enabled.linux_names.isEmpty)
+    let lanOnly = """
+    {"relay_url":"","pair_id":"p","peer_pub":"abc"}
+    """
+    let disabled = try JSONDecoder().decode(AgentConfig.self, from: Data(lanOnly.utf8))
+    #expect(!disabled.relay_enabled)
+    let explicit = """
+    {"relay_url":"wss://relay.example/ws","pair_id":"p","peer_pub":"abc","relay_enabled":false,"lan_port":51234}
+    """
+    let forced = try JSONDecoder().decode(AgentConfig.self, from: Data(explicit.utf8))
+    #expect(!forced.relay_enabled)
+    #expect(forced.lan_port == 51234)
+}
+
+@Test func mergingEmptyRelayDisablesRelay() throws {
+    let local = IdentityKeyPair()
+    let peer = IdentityKeyPair()
+    let (config, _) = try AgentConfig.mergingLinuxPeer(
+        existing: nil,
+        relayURL: "",
+        pairID: "lan",
+        peerPub: peer.publicBase64,
+        localPublicKey: local.publicKey.rawRepresentation
+    )
+    #expect(config.relay_url.isEmpty)
+    #expect(!config.relay_enabled)
+    #expect(config.lan_port == 0)
+}
+
+@Test func removingLinuxPeerPromotesTheNextKeyAndClearsTheLast() throws {
+    let first = IdentityKeyPair()
+    let second = IdentityKeyPair()
+    var config = sampleConfig(peer: first.publicBase64)
+    config.linux_pubs = [second.publicBase64]
+    config.linux_names = [first.deviceID: "fedora", second.deviceID: "ubuntu"]
+    let promoted = config.removingLinuxPeer(deviceID: first.deviceID)
+    #expect(promoted.peer_pub == second.publicBase64)
+    #expect(promoted.linux_pubs.isEmpty)
+    #expect(promoted.linux_names[first.deviceID] == nil)
+    #expect(promoted.linux_names[second.deviceID] == "ubuntu")
+    #expect(promoted.relay_url == config.relay_url)
+    #expect(promoted.enable_clipboard == false)
+    let cleared = promoted.removingLinuxPeer(deviceID: second.deviceID)
+    #expect(cleared.peer_pub.isEmpty)
+    #expect(cleared.linux_pubs.isEmpty)
+    #expect(cleared.linux_names.isEmpty)
+    #expect(cleared.relay_url == config.relay_url)
+    #expect(cleared.pair_id == config.pair_id)
+    let untouched = config.removingLinuxPeer(deviceID: "not-a-peer")
+    #expect(untouched.peer_pub == first.publicBase64)
+    #expect(untouched.linux_pubs == [second.publicBase64])
+}
+
 @Test func pairingCodeRoleMustBeLinux() {
     #expect(AgentConfig.isLinuxPairingRole(ProtocolConst.roleLinux))
     #expect(!AgentConfig.isLinuxPairingRole(ProtocolConst.roleMac))

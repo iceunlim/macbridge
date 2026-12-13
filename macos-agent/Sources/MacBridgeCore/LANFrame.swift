@@ -34,22 +34,22 @@ public enum LANFrame {
 
 public enum ClipPlan: Equatable, Sendable {
     case eager
-    case offer
     case drop
 
     private static let maxSingleFrameBody = ProtocolConst.maxLANFrameBytes - 1024 * 1024
 
-    /// 按通道决定直接同步、局域网 Lazy Pull 还是跳过：
-    /// - 中继：不超过中继直接同步上限直接推送，超限跳过。
-    /// - 局域网：不超过局域网直接同步上限直接推送，超限全部走不设总上限的 Lazy Pull。
+    /// 正文大于 0 且不超过当前通道与单帧上限中的较小值时直接同步，否则丢弃。
     public static func decide(size: Int, onLAN: Bool, relayCap: Int, lanCap: Int) -> ClipPlan {
         if size <= 0 { return .drop }
-        if !onLAN {
-            let cap = min(relayCap > 0 ? relayCap : ProtocolConst.maxClipboardBytes, maxSingleFrameBody)
-            return size <= cap ? .eager : .drop
-        }
-        let eagerCap = min(lanCap > 0 ? lanCap : ProtocolConst.defaultLANMaxClipBytes, maxSingleFrameBody)
-        return size <= eagerCap ? .eager : .offer
+        return size <= extractCap(onLAN: onLAN, relayCap: relayCap, lanCap: lanCap) ? .eager : .drop
+    }
+
+    /// 读取和发送时的实际上限，不超过单帧正文。
+    public static func extractCap(onLAN: Bool, relayCap: Int, lanCap: Int) -> Int {
+        let route = onLAN
+            ? (lanCap > 0 ? lanCap : ProtocolConst.defaultLANMaxClipBytes)
+            : (relayCap > 0 ? relayCap : ProtocolConst.maxClipboardBytes)
+        return min(route, maxSingleFrameBody)
     }
 }
 

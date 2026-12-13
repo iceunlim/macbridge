@@ -127,17 +127,6 @@ final class CaptureModules: @unchecked Sendable {
         clipboard?.installLocal(mime: mime, text: text, textFallback: textFallback, rawBytes: rawBytes, sha256: sha256) ?? false
     }
 
-    @discardableResult
-    func applyRemoteOffer(
-        _ offer: ClipOffer,
-        markTransient: Bool,
-        pull: @escaping @Sendable (String) -> Result<Data, Error>,
-        onPulled: (@Sendable (ClipOffer, Data) -> Void)? = nil
-    ) -> Bool {
-        guard config.enable_clipboard else { return false }
-        return clipboard?.applyRemoteOffer(offer, markTransient: markTransient, pull: pull, onPulled: onPulled) ?? false
-    }
-
     func clearSentClipboardHash() {
         clipboard?.clearLastSentHash()
     }
@@ -193,6 +182,11 @@ enum MenuSymbol {
     }()
 }
 
+/// 配对确认框的 60 秒超时标记。runModal 期间由主队列改写。
+private final class PairTimeoutFlag {
+    var marked = false
+}
+
 /// 菜单栏控制器：连接中继，采集剪贴板、短信和来电，并维护状态菜单。
 @MainActor
 final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -204,13 +198,9 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var relayClient: RelayClient?
     private var lanServer: LANServer?
     private let router = SessionRouter()
-    private var clipExchange: ClipExchange?
     private let lanPeerIDs = IDSet()
     private let relayPeerIDs = IDSet()
-    private let pullLimit = IntBox(ProtocolConst.defaultLANMaxClipBytes)
     private var latestEndpoints: LANEndpoints?
-    private var localOffer: ClipOffer?
-    private var remoteOffer: ClipOffer?
     private var modules: CaptureModules?
     private var focusWatcher: FocusWatcher?
     private var focusSessionReady = false
@@ -326,44 +316,58 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startServicesIfConfigured() {
-        guard config != nil else {
+        startLAN()
+        guard let cfg = config, !cfg.pinnedLinuxKeys().isEmpty else {
             connectionHold = .needsPairing
-            connStatusMenuItem.title = L10n.text("status.unpaired_short")
+            refreshMenuStatus()
             return
         }
-        startRelay()
+        connectionHold = .followRelay
+        syncRelay()
         reloadCapture()
-        if focusWatcher == nil {
-            let watcher = FocusWatcher { [weak self] _ in
-                Task { @MainActor in
-                    self?.publishFocus(force: false)
-                    self?.refreshMenuStatus()
-                }
-            }
-            focusWatcher = watcher
-            watcher.start()
-        }
+        startFocusWatcher()
         refreshMenuStatus()
     }
 
-    /// 用当前配置和同一把身份密钥连接中继。改地址时先停掉旧连接。
-    private func startRelay() {
+    private func startFocusWatcher() {
+        if focusWatcher != nil { return }
+        let watcher = FocusWatcher { [weak self] _ in
+            Task { @MainActor in
+                self?.publishFocus(force: false)
+                self?.refreshMenuStatus()
+            }
+        }
+        focusWatcher = watcher
+        watcher.start()
+    }
+
+    /// 中继只在开关打开且地址合法时连接。关掉开关后停掉连接，局域网继续工作。
+    private func syncRelay() {
         guard let cfg = config, let id = identity else { return }
+        let want = cfg.relay_enabled && RelayEndpoint.healthURL(from: cfg.relay_url) != nil && !cfg.pinnedLinuxKeys().isEmpty
         relayClient?.stop()
         relayClient = nil
-        ensureClipExchange()
+        relayPeerIDs.set([])
+        guard want else {
+            if cfg.relay_enabled {
+                connectionHold = .configError(L10n.text("settings.relay_invalid"))
+            } else if case .configError = connectionHold {
+                connectionHold = .followRelay
+            }
+            if lanPeerIDs.get().isEmpty {
+                focusSessionReady = false
+                lastSentFocus = nil
+                currentStatus = BridgeStatus()
+            }
+            bindRouter()
+            refreshPeerPresence()
+            return
+        }
         do {
-            let exchange = clipExchange
             let client = try RelayClient(
                 config: cfg,
                 identity: id,
                 onPayload: { [weak self] payload, body, deviceID in
-                    if payload.type == ProtocolConst.msgTypeClipOffer, let offer = payload.clip_offer {
-                        exchange?.rememberRemote(offer, from: deviceID)
-                    }
-                    if exchange?.ingest(payload: payload, body: body, from: deviceID) == true {
-                        return
-                    }
                     Task { @MainActor in
                         self?.applyInbound(payload, body: body, from: deviceID, localDeviceID: id.deviceID)
                     }
@@ -371,38 +375,20 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 onStatusChange: { [weak self] st in
                     Task { @MainActor in
                         guard let self else { return }
-                        self.peerOnline.set(st.peerOnline)
                         self.currentStatus = st
                         self.relayPeerIDs.set(self.relayClient?.sessionDeviceIDs() ?? [])
-                        self.refreshPullLimit()
-                        if !st.e2eeReady {
+                        if !st.e2eeReady && self.lanPeerIDs.get().isEmpty {
                             self.focusSessionReady = false
                             self.lastSentFocus = nil
                         }
+                        self.refreshPeerPresence()
                         self.refreshMenuStatus()
                     }
                 },
                 onSessionReady: { [weak self] deviceID in
                     Task { @MainActor in
-                        guard let self else { return }
-                        self.focusSessionReady = true
-                        self.relayPeerIDs.set(self.relayClient?.sessionDeviceIDs() ?? [])
-                        self.bindRouter()
-                        if self.config?.enable_focus == true {
-                            self.publishFocus(force: true, onlyDeviceID: deviceID)
-                        } else {
-                            // 主开关已关闭时补发 false，释放该 Linux 可能残留的勿扰锁存。
-                            self.router.deliver(payload: Payload(
-                                type: ProtocolConst.msgTypeDoNotDisturb,
-                                dnd: DoNotDisturbState(enabled: false)
-                            ), onlyDeviceID: deviceID)
-                        }
-                        self.publishRules(onlyDeviceID: deviceID)
-                        self.sendEndpoints(to: deviceID)
-                        self.modules?.clearSentClipboardHash()
-                        if self.config?.enable_clipboard == true {
-                            self.replayClipboard(to: deviceID)
-                        }
+                        self?.relayPeerIDs.set(self?.relayClient?.sessionDeviceIDs() ?? [])
+                        self?.handleSessionReady(deviceID)
                     }
                 }
             )
@@ -410,17 +396,38 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             bindRouter()
             connectionHold = .followRelay
             client.start()
-            startLAN()
         } catch {
             connectionHold = .configError(error.localizedDescription)
+            bindRouter()
         }
     }
 
-    private func restartRelay() {
-        focusSessionReady = false
-        lastSentFocus = nil
-        currentStatus = BridgeStatus()
-        startRelay()
+    /// 局域网或中继会话刚建立时，把规则、勿扰和当前剪贴板直接补发过去。
+    private func handleSessionReady(_ deviceID: String) {
+        focusSessionReady = true
+        bindRouter()
+        refreshPeerPresence()
+        if config?.enable_focus == true {
+            publishFocus(force: true, onlyDeviceID: deviceID)
+        } else {
+            router.deliver(payload: Payload(
+                type: ProtocolConst.msgTypeDoNotDisturb,
+                dnd: DoNotDisturbState(enabled: false)
+            ), onlyDeviceID: deviceID)
+        }
+        publishRules(onlyDeviceID: deviceID)
+        sendEndpoints(to: deviceID)
+        modules?.clearSentClipboardHash()
+        if config?.enable_clipboard == true {
+            replayClipboard(to: deviceID)
+        }
+        refreshMenuStatus()
+    }
+
+    private func refreshPeerPresence() {
+        let lan = !lanPeerIDs.get().isEmpty
+        let relay = config?.relay_enabled == true && currentStatus.peerOnline
+        peerOnline.set(lan || relay)
     }
 
     /// 静音变化时发给所有已建立会话的 Linux。后上线的那一台由会话就绪回调单独补发。
@@ -437,31 +444,55 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ), onlyDeviceID: onlyDeviceID)
     }
 
-    /// 把 Mac 上保存的规则发给 Linux。Linux 不能把这份记录再写回来。
+    /// 把 Mac 上保存的规则和本机主机名发给 Linux。Linux 不能把规则再写回来。
     private func publishRules(onlyDeviceID: String? = nil) {
         guard focusSessionReady, let cfg = config else { return }
         router.deliver(payload: Payload(
             type: ProtocolConst.msgTypeRulesState,
-            settings: cfg.sharedSettings()
+            settings: cfg.sharedSettings(),
+            peer_name: currentLANAdvertisedName()
         ), onlyDeviceID: onlyDeviceID)
     }
 
     private func commitSettings(_ updated: AgentConfig, pushRules: Bool = false) {
-        let previousURL = config?.relay_url
+        let previous = config
         config = updated
         try? store.saveConfig(updated)
-        if previousURL != updated.relay_url {
-            restartRelay()
+        let relayChanged = previous?.relay_enabled != updated.relay_enabled || previous?.relay_url != updated.relay_url
+        // 还没有配置文件时，不要因为默认端口 0 把正在配对的监听重启掉。
+        let portChanged = previous.map { $0.lan_port != updated.lan_port } ?? false
+        let keysChanged = previous?.pinnedLinuxKeys() != updated.pinnedLinuxKeys()
+        let wasPaired = !(previous?.pinnedLinuxKeys().isEmpty ?? true)
+        let nowPaired = !updated.pinnedLinuxKeys().isEmpty
+        if nowPaired {
             reloadCapture()
-            refreshMenuStatus()
-            return
+        } else {
+            modules?.stop()
+            modules = nil
         }
-        reloadCapture()
-        refreshPullLimit()
-        syncLANServer()
+        if portChanged || lanServer == nil {
+            startLAN()
+        } else if keysChanged {
+            try? lanServer?.updatePinnedKeys(updated.pinnedLinuxKeys())
+        }
+        if !nowPaired {
+            connectionHold = .needsPairing
+            relayClient?.stop()
+            relayClient = nil
+            relayPeerIDs.set([])
+        } else {
+            if !wasPaired {
+                connectionHold = .followRelay
+                startFocusWatcher()
+            }
+            if !wasPaired || relayChanged || keysChanged {
+                syncRelay()
+            }
+        }
         if pushRules {
             publishRules()
         }
+        refreshMenuStatus()
     }
 
     private func reloadCapture() {
@@ -479,9 +510,11 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hasOnlinePeer: { [flag = peerOnline] in
                 flag.get()
             },
-            byteLimit: { [lanPeerIDs, relayCap = cfg.max_clip_bytes, lanCap = cfg.lanClipLimit()] in
-                if lanPeerIDs.get().isEmpty { return relayCap }
-                return max(relayCap, lanCap)
+            byteLimit: { [relayOn = cfg.relay_enabled, relayCap = cfg.max_clip_bytes, lanCap = cfg.lanClipLimit()] in
+                let lan = ClipPlan.extractCap(onLAN: true, relayCap: relayCap, lanCap: lanCap)
+                guard relayOn else { return lan }
+                let relay = ClipPlan.extractCap(onLAN: false, relayCap: relayCap, lanCap: lanCap)
+                return max(lan, relay)
             },
             onLocalClipboard: { [weak self] content in
                 Task { @MainActor in
@@ -500,10 +533,16 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openSettings() {
-        guard let cfg = config else { return }
+        let cfg = config ?? AgentConfig(relay_url: "", pair_id: "default", peer_pub: "", relay_enabled: false)
         settingsWindow?.window?.close()
         let window = SettingsWindow(config: cfg, updater: updater, diskAccess: { [weak self] in
             self?.currentDiskAccess() ?? .checking
+        }, lanPort: { [weak self] in
+            self?.lanServer?.listeningPort() ?? 0
+        }, peers: { [weak self] in
+            self?.pairedRows() ?? []
+        }, onRemove: { [weak self] updated in
+            self?.commitSettings(updated)
         }, onClearHistory: { [weak self] in
             self?.clearHistoryNow() ?? false
         }) { [weak self] updated in
@@ -514,6 +553,16 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func applyInbound(_ payload: Payload, body: Data, from deviceID: String, localDeviceID: String) {
+        if payload.type == ProtocolConst.msgTypePeerInfo {
+            let name = payload.peer_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !name.isEmpty, !deviceID.isEmpty, var cfg = config, cfg.linux_names[deviceID] != name {
+                cfg.linux_names[deviceID] = name
+                config = cfg
+                try? store.saveConfig(cfg)
+                settingsWindow?.refreshPeers()
+            }
+            return
+        }
         if payload.type == ProtocolConst.msgTypeRulesGet {
             publishRules()
             return
@@ -528,9 +577,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cfg.clip_rtf = settings.clip_rtf
             cfg.clip_image = settings.clip_image
             cfg.clip_files = settings.clip_files
-            cfg.lan_direct_enabled = settings.lan_direct_enabled
+            cfg.lan_direct_enabled = true
             cfg.lan_max_clip_bytes = settings.lan_max_clip_bytes > 0 ? settings.lan_max_clip_bytes : cfg.lan_max_clip_bytes
-            cfg.mark_transient = settings.mark_transient
             cfg.history_enabled = settings.history_enabled
             cfg.history_max_items = HistoryLimits.items(settings.history_max_items)
             cfg.history_max_mb = HistoryLimits.megabytes(settings.history_max_mb)
@@ -543,24 +591,6 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if payload.type == ProtocolConst.msgTypeHistoryAction, let action = payload.history_action {
             performHistoryAction(action, requester: deviceID, localDeviceID: localDeviceID)
-            return
-        }
-        if payload.type == ProtocolConst.msgTypeClipOffer, let offer = payload.clip_offer {
-            guard offer.origin_device_id != localDeviceID, config?.enable_clipboard == true else { return }
-            remoteOffer = offer
-            localOffer = nil
-            lastClipboard = nil
-            lastClipboardBody = Data()
-            let mark = config?.mark_transient == true
-            let exchange = clipExchange
-            _ = modules?.applyRemoteOffer(offer, markTransient: mark, pull: { offerID in
-                exchange?.pull(offerID) ?? .failure(OfferPullError.failed("missing"))
-            }, onPulled: { [weak self] pulled, data in
-                Task { @MainActor in
-                    self?.recordPulledOffer(pulled, data: data)
-                }
-            })
-            router.deliver(payload: payload, body: Data(), exceptDeviceIDs: [deviceID])
             return
         }
         guard payload.type == ProtocolConst.msgTypeClipboard, let clip = payload.clipboard else { return }
@@ -584,8 +614,6 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 写进本机剪贴板后，把同一份转给其他 Linux。来源设备不收回，避免自己的复制再触发一次。
         if wrote {
             rememberClipboard(payload, body: raw)
-            remoteOffer = nil
-            localOffer = nil
             recordHistory(
                 kind: clipKind(clip.mime),
                 mime: clip.mime,
@@ -612,38 +640,16 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastClipboardBody = body
     }
 
-    /// 后连上的 Linux 立刻拿到当前剪贴板、设置和勿扰，不必等下一次变化。
+    /// 后连上的 Linux 立刻拿到当前剪贴板。超过这条通道上限的内容直接跳过。
     private func replayClipboard(to deviceID: String) {
         guard let localID = identity?.deviceID, let cfg = config else { return }
+        guard !lastClipboardBody.isEmpty, lastClipboard != nil else { return }
         let onLAN = lanServer?.hasSession(deviceID: deviceID) == true
-        if !lastClipboardBody.isEmpty, lastClipboard != nil {
-            switch ClipPlan.decide(size: lastClipboardBody.count, onLAN: onLAN, relayCap: cfg.max_clip_bytes, lanCap: cfg.lanClipLimit()) {
-            case .eager:
-                guard let payload = ClipboardReplay.forDevice(lastClipboard, deviceID: deviceID, localDeviceID: localID) else { return }
-                router.deliver(payload: payload, body: lastClipboardBody, onlyDeviceID: deviceID)
-            case .offer:
-                let offer = offerForReplay(to: deviceID, onLAN: onLAN, localID: localID)
-                if let offer {
-                    router.deliver(payload: Payload(type: ProtocolConst.msgTypeClipOffer, clip_offer: offer), onlyDeviceID: deviceID)
-                }
-            case .drop:
-                break
-            }
+        guard ClipPlan.decide(size: lastClipboardBody.count, onLAN: onLAN, relayCap: cfg.max_clip_bytes, lanCap: cfg.lanClipLimit()) == .eager else {
             return
         }
-        if let offer = remoteOffer, offer.expires_at > Int64(Date().timeIntervalSince1970), onLAN {
-            router.deliver(payload: Payload(type: ProtocolConst.msgTypeClipOffer, clip_offer: offer), onlyDeviceID: deviceID)
-        }
-    }
-
-    private func ensureClipExchange() {
-        if clipExchange != nil { return }
-        let delivery = router
-        let limit = pullLimit
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("macbridge-offers", isDirectory: true)
-        clipExchange = ClipExchange(directory: dir, maxBytes: { limit.get() }) { payload, body, only in
-            delivery.deliver(payload: payload, body: body, onlyDeviceID: only)
-        }
+        guard let payload = ClipboardReplay.forDevice(lastClipboard, deviceID: deviceID, localDeviceID: localID) else { return }
+        router.deliver(payload: payload, body: lastClipboardBody, onlyDeviceID: deviceID)
     }
 
     private func bindRouter() {
@@ -662,33 +668,85 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
-    private func refreshPullLimit() {
-        guard let cfg = config else { return }
-        // 局域网直连时 Lazy Pull 不设总上限；仅走中继时受中继直接同步上限约束。
-        let cap = lanPeerIDs.get().isEmpty ? cfg.max_clip_bytes : ProtocolConst.noClipLimit
-        pullLimit.set(cap)
+    private func pairedRows() -> [PairedLinuxRow] {
+        guard let cfg = config else { return [] }
+        let lan = lanPeerIDs.get()
+        let relay = relayPeerIDs.get()
+        return cfg.linuxPeers().map { peer in
+            let status: String
+            if lan.contains(peer.deviceID) {
+                status = L10n.text("settings.peer_lan")
+            } else if relay.contains(peer.deviceID) {
+                status = L10n.text("settings.peer_relay")
+            } else {
+                status = L10n.text("settings.peer_offline")
+            }
+            let name = peer.name.isEmpty ? String(peer.deviceID.prefix(8)) : peer.name
+            return PairedLinuxRow(
+                id: peer.deviceID,
+                name: name,
+                shortID: String(peer.deviceID.prefix(8)),
+                status: status
+            )
+        }
+    }
+
+    private func presentPairRequest(_ request: LANPairRequest, respond: @escaping (Bool) -> Void) {
+        let allow = confirmPair(request)
+        if allow {
+            acceptLinuxPeer(request)
+        }
+        respond(allow)
+    }
+
+    private func confirmPair(_ request: LANPairRequest) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        let name = request.peerName.isEmpty ? String(request.deviceID.prefix(8)) : request.peerName
+        alert.messageText = L10n.format("pair.request_title", [name])
+        alert.informativeText = L10n.format("pair.request_body", [request.fingerprint])
+        alert.addButton(withTitle: L10n.text("pair.allow"))
+        alert.addButton(withTitle: L10n.text("pair.reject"))
+        alert.alertStyle = .informational
+        alert.window.level = .floating
+        let timedOut = PairTimeoutFlag()
+        let work = DispatchWorkItem {
+            timedOut.marked = true
+            NSApp.abortModal()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: work)
+        let code = alert.runModal()
+        work.cancel()
+        if timedOut.marked { return false }
+        return code == .alertFirstButtonReturn
+    }
+
+    private func acceptLinuxPeer(_ request: LANPairRequest) {
+        let next: AgentConfig
+        if let current = config {
+            next = current.addingLinuxPeer(pub: request.peerPub, name: request.peerName)
+        } else {
+            let created = AgentConfig(relay_url: "", pair_id: "default", peer_pub: "", relay_enabled: false)
+            next = created.addingLinuxPeer(pub: request.peerPub, name: request.peerName)
+        }
+        commitSettings(next)
+        settingsWindow?.reloadConfig(next)
     }
 
     private func startLAN() {
-        guard let cfg = config, cfg.lan_direct_enabled, let id = identity else {
-            syncLANServer()
-            return
-        }
+        guard let id = identity else { return }
+        let pairID = config?.pair_id ?? "default"
+        let keys = config?.pinnedLinuxKeys() ?? []
+        let port = config?.lan_port ?? 0
         lanServer?.stop()
-        ensureClipExchange()
-        let exchange = clipExchange
+        lanServer = nil
         do {
             let server = try LANServer(
-                pairID: cfg.pair_id,
+                pairID: pairID,
                 identity: id,
-                pinnedLinuxKeys: cfg.pinnedLinuxKeys(),
+                pinnedLinuxKeys: keys,
+                fixedPort: port,
                 onPayload: { [weak self] payload, body, deviceID in
-                    if payload.type == ProtocolConst.msgTypeClipOffer, let offer = payload.clip_offer {
-                        exchange?.rememberRemote(offer, from: deviceID)
-                    }
-                    if exchange?.ingest(payload: payload, body: body, from: deviceID) == true {
-                        return
-                    }
                     Task { @MainActor in
                         self?.applyInbound(payload, body: body, from: deviceID, localDeviceID: id.deviceID)
                     }
@@ -703,11 +761,26 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     ))
                 }
             }
+            server.setSessionReadyHandler { [weak self] deviceID in
+                Task { @MainActor in
+                    self?.handleSessionReady(deviceID)
+                }
+            }
             server.setSessionsHandler { [weak self] ids in
                 Task { @MainActor in
-                    self?.lanPeerIDs.set(ids)
-                    self?.refreshPullLimit()
-                    self?.refreshMenuStatus()
+                    guard let self else { return }
+                    self.lanPeerIDs.set(ids)
+                    if ids.isEmpty && !self.currentStatus.e2eeReady {
+                        self.focusSessionReady = false
+                        self.lastSentFocus = nil
+                    }
+                    self.refreshPeerPresence()
+                    self.refreshMenuStatus()
+                }
+            }
+            server.setPairRequestHandler { [weak self] request, respond in
+                Task { @MainActor in
+                    self?.presentPairRequest(request, respond: respond)
                 }
             }
             try server.start()
@@ -718,27 +791,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bindRouter()
     }
 
-    private func syncLANServer() {
-        guard let cfg = config, cfg.lan_direct_enabled else {
-            lanServer?.stop()
-            lanServer = nil
-            lanPeerIDs.set([])
-            latestEndpoints = nil
-            bindRouter()
-            relayClient?.sendPayload(Payload(
-                type: ProtocolConst.msgTypeLANEndpoints,
-                lan_endpoints: LANEndpoints(port: 0, ips: [])
-            ))
-            refreshPullLimit()
-            return
-        }
-        if lanServer == nil {
-            startLAN()
-        }
-    }
-
     private func sendEndpoints(to deviceID: String) {
-        guard config?.lan_direct_enabled == true, let endpoints = latestEndpoints, endpoints.port > 0 else { return }
+        guard let endpoints = latestEndpoints, endpoints.port > 0 else { return }
         relayClient?.sendPayload(Payload(
             type: ProtocolConst.msgTypeLANEndpoints,
             lan_endpoints: endpoints
@@ -747,7 +801,6 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func publishLocalClipboard(_ content: ClipboardContent) {
         guard let cfg = config, let origin = identity?.deviceID else { return }
-        refreshPullLimit()
         let sync = ClipboardSync(
             origin_device_id: origin,
             mime: content.mime,
@@ -767,74 +820,12 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             fileNames: content.fileNames,
             origin: origin
         )
-        remoteOffer = nil
-        var offerIDs: [String] = []
-        var eagerIDs: [String] = []
         for peer in router.peers() {
-            switch ClipPlan.decide(size: content.rawBytes.count, onLAN: peer.onLAN, relayCap: cfg.max_clip_bytes, lanCap: cfg.lanClipLimit()) {
-            case .eager:
-                eagerIDs.append(peer.deviceID)
-            case .offer:
-                offerIDs.append(peer.deviceID)
-            case .drop:
-                break
+            guard ClipPlan.decide(size: content.rawBytes.count, onLAN: peer.onLAN, relayCap: cfg.max_clip_bytes, lanCap: cfg.lanClipLimit()) == .eager else {
+                continue
             }
+            router.deliver(payload: payload, body: content.rawBytes, onlyDeviceID: peer.deviceID)
         }
-        for id in eagerIDs {
-            router.deliver(payload: payload, body: content.rawBytes, onlyDeviceID: id)
-        }
-        guard !offerIDs.isEmpty else {
-            localOffer = nil
-            return
-        }
-        let offer = makeOffer(content: content, origin: origin, transient: cfg.mark_transient)
-        try? clipExchange?.store.put(offer: offer, body: content.rawBytes)
-        localOffer = offer
-        let offerPayload = Payload(type: ProtocolConst.msgTypeClipOffer, clip_offer: offer)
-        for id in offerIDs {
-            router.deliver(payload: offerPayload, onlyDeviceID: id)
-        }
-    }
-
-    private func offerForReplay(to deviceID: String, onLAN: Bool, localID: String) -> ClipOffer? {
-        if var offer = localOffer, onLAN, offer.expires_at > Int64(Date().timeIntervalSince1970) {
-            if offer.origin_device_id == deviceID {
-                offer.origin_device_id = localID
-            }
-            return offer
-        }
-        guard lastClipboard?.clipboard != nil else { return nil }
-        let offer = makeOffer(
-            content: ClipboardContent(
-                mime: lastClipboard?.clipboard?.mime ?? ProtocolConst.mimeClipboardPlain,
-                rawBytes: lastClipboardBody,
-                text: nil,
-                textFallback: lastClipboard?.clipboard?.text_fallback,
-                fileNames: lastClipboard?.clipboard?.file_names,
-                sha256: lastClipboard?.clipboard?.sha256 ?? "",
-                sourceApp: lastClipboard?.clipboard?.source_app
-            ),
-            origin: localID,
-            transient: config?.mark_transient == true
-        )
-        try? clipExchange?.store.put(offer: offer, body: lastClipboardBody)
-        localOffer = offer
-        return onLAN ? offer : nil
-    }
-
-    private func makeOffer(content: ClipboardContent, origin: String, transient: Bool) -> ClipOffer {
-        ClipOffer(
-            offer_id: UUID().uuidString.lowercased(),
-            origin_device_id: origin,
-            kind: clipKind(content.mime),
-            mime: content.mime,
-            size: Int64(content.rawBytes.count),
-            sha256: content.sha256,
-            file_names: content.fileNames,
-            text_fallback: content.textFallback,
-            transient: transient,
-            expires_at: Int64(Date().addingTimeInterval(5 * 60).timeIntervalSince1970)
-        )
     }
 
     private func clipKind(_ mime: String) -> String {
@@ -907,18 +898,6 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func recordPulledOffer(_ offer: ClipOffer, data: Data) {
-        recordHistory(
-            kind: offer.kind,
-            mime: offer.mime,
-            sha256: offer.sha256,
-            body: data,
-            textFallback: offer.text_fallback,
-            fileNames: offer.file_names,
-            origin: offer.origin_device_id
-        )
-    }
-
     private func replyHistoryList(_ req: HistoryListReq, to deviceID: String) {
         let items: [HistorySummary]
         if config?.history_enabled == true, let store = ensureHistoryStore() {
@@ -978,6 +957,12 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     replyHistoryAction(reqID: action.req_id, ok: false, error: "missing", to: requester)
                     return
                 }
+                let onLAN = lanServer?.hasSession(deviceID: requester) == true
+                guard let cfg = config,
+                      ClipPlan.decide(size: item.body.count, onLAN: onLAN, relayCap: cfg.max_clip_bytes, lanCap: cfg.lanClipLimit()) == .eager else {
+                    replyHistoryAction(reqID: action.req_id, ok: false, error: "too_large", to: requester)
+                    return
+                }
                 try sendHistoryPaste(item, to: requester, localDeviceID: localDeviceID)
             default:
                 replyHistoryAction(reqID: action.req_id, ok: false, error: "bad_action", to: requester)
@@ -992,38 +977,16 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func sendHistoryPaste(_ item: HistoryPayload, to deviceID: String, localDeviceID: String) throws {
-        if item.body.count <= ProtocolConst.lazyPullThreshold {
-            let sync = ClipboardSync(
-                origin_device_id: localDeviceID,
-                mime: item.summary.mime,
-                sha256: item.sha256,
-                text_fallback: item.textFallback,
-                file_names: item.summary.file_names
-            )
-            router.deliver(
-                payload: Payload(type: ProtocolConst.msgTypeClipboard, clipboard: sync),
-                body: item.body,
-                onlyDeviceID: deviceID
-            )
-            return
-        }
-        ensureClipExchange()
-        let content = ClipboardContent(
+        let sync = ClipboardSync(
+            origin_device_id: localDeviceID,
             mime: item.summary.mime,
-            rawBytes: item.body,
-            text: nil,
-            textFallback: item.textFallback,
-            fileNames: item.summary.file_names,
             sha256: item.sha256,
-            sourceApp: nil
+            text_fallback: item.textFallback,
+            file_names: item.summary.file_names
         )
-        let offer = makeOffer(content: content, origin: localDeviceID, transient: config?.mark_transient == true)
-        guard let exchange = clipExchange else {
-            throw HistoryStoreError.io("offer store missing")
-        }
-        try exchange.store.put(offer: offer, body: item.body)
         router.deliver(
-            payload: Payload(type: ProtocolConst.msgTypeClipOffer, clip_offer: offer),
+            payload: Payload(type: ProtocolConst.msgTypeClipboard, clipboard: sync),
+            body: item.body,
             onlyDeviceID: deviceID
         )
     }
@@ -1124,6 +1087,12 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         callsItem.toolTip = switchTip("tip.calls", health: callHealth, enabled: cfg?.enable_calls == true)
         focusMenuItem.toolTip = L10n.text("tip.focus")
         settingsWindow?.refreshPermissions()
+        settingsWindow?.refreshPeers()
+        if !lanPeerIDs.get().isEmpty {
+            connStatusMenuItem.title = L10n.text("status.connected")
+            connStatusMenuItem.toolTip = routeTip()
+            return
+        }
         switch connectionHold {
         case .needsPairing:
             connStatusMenuItem.title = L10n.text("status.unpaired_short")
@@ -1136,6 +1105,10 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard cfg != nil else { return }
         connStatusMenuItem.toolTip = routeTip()
+        if cfg?.relay_enabled != true {
+            connStatusMenuItem.title = L10n.text("status.waiting_short")
+            return
+        }
         if currentStatus.e2eeReady {
             connStatusMenuItem.title = L10n.text("status.connected")
         } else if currentStatus.connected && currentStatus.peerOnline {
@@ -1266,27 +1239,6 @@ final class IDSet: @unchecked Sendable {
     }
 }
 
-final class IntBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Int
-
-    init(_ value: Int) {
-        self.value = value
-    }
-
-    func set(_ value: Int) {
-        lock.lock()
-        self.value = value
-        lock.unlock()
-    }
-
-    func get() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
-    }
-}
-
 func parseArgValue(_ flag: String, in args: [String]) -> String? {
     guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
     return args[idx + 1]
@@ -1312,16 +1264,15 @@ func runCLIOrMenuBar() {
             print(L10n.text(created ? "mac.cli.init_created" : "mac.cli.init_loaded"))
             print(L10n.format("mac.cli.device_id", [id.deviceID]))
             print(L10n.format("mac.cli.public_key", [id.publicBase64]))
-            if let relayURL = parseArgValue("--relay", in: args) {
-                let pairID = parseArgValue("--pair-id", in: args) ?? "default"
-                let code = try PairBundle(
-                    relay_url: relayURL,
-                    pair_id: pairID,
-                    peer_role: ProtocolConst.roleMac,
-                    peer_pub: id.publicBase64
-                ).encodePairingString()
-                print(L10n.format("mac.cli.pair_for_linux", [code]))
-            }
+            let relayURL = parseArgValue("--relay", in: args) ?? ""
+            let pairID = parseArgValue("--pair-id", in: args) ?? "default"
+            let code = try PairBundle(
+                relay_url: relayURL,
+                pair_id: pairID,
+                peer_role: ProtocolConst.roleMac,
+                peer_pub: id.publicBase64
+            ).encodePairingString()
+            print(L10n.format("mac.cli.pair_for_linux", [code]))
         } catch {
             fputs(L10n.format("mac.cli.init_failed", ["\(error)"]) + "\n", stderr)
             exit(1)
@@ -1344,12 +1295,11 @@ func runCLIOrMenuBar() {
                 pairID = bundle.pair_id
                 peerPub = bundle.peer_pub
             } else {
-                guard let relay = parseArgValue("--relay", in: args),
-                      let pub = parseArgValue("--peer-pub", in: args) else {
-                    fputs("Usage: MacBridgeAgent pair --code <macbridge1:...> OR --relay <wss://...> --peer-pub <b64> [--pair-id default]\n", stderr)
+                guard let pub = parseArgValue("--peer-pub", in: args) else {
+                    fputs("Usage: MacBridgeAgent pair --code <macbridge1:...> OR --peer-pub <b64> [--relay wss://...] [--pair-id default]\n", stderr)
                     exit(1)
                 }
-                relayURL = relay
+                relayURL = parseArgValue("--relay", in: args) ?? ""
                 pairID = parseArgValue("--pair-id", in: args) ?? "default"
                 peerPub = pub
             }
@@ -1373,8 +1323,8 @@ func runCLIOrMenuBar() {
         print("""
         Usage: MacBridgeAgent [command]
           (no args)     Start macOS Menu Bar app
-          init          Generate/show Ed25519 identity key (add --relay wss://... to print pairing string)
-          pair          Bind Fedora peer public key (--code <macbridge1:...> or --relay & --peer-pub)
+          init          Generate/show Ed25519 identity key and a pairing string (omit --relay for LAN only)
+          pair          Bind a Linux peer (--code <macbridge1:...> or --peer-pub; --relay is optional)
         """)
     }
 }

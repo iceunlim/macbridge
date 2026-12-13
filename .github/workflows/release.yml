@@ -144,6 +144,8 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" \
             go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "$stage/macbridge-linux" ./cmd/macbridge-linux
           cp deploy/macbridge-linux.service "$stage/macbridge-linux.service"
+          cp deploy/install-linux.sh "$stage/install.sh"
+          chmod 0755 "$stage/install.sh"
           mkdir -p "$stage/gnome-extension/macbridge@iceunlim.github.io/locale"
           cp -R gnome-extension/macbridge@iceunlim.github.io "$stage/gnome-extension/"
           cp -R gnome-extension/macbridge@iceunlim.github.io/locale/. \

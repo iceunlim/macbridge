@@ -17,6 +17,9 @@ public enum ProtocolConst {
     public static let opError = "error"
     public static let opLANPing = "lan_ping"
     public static let opLANPong = "lan_pong"
+    public static let opPairRequest = "pair_request"
+    public static let opPairPending = "pair_pending"
+    public static let opPairResponse = "pair_response"
 
     public static let msgTypeClipboard = "clipboard_sync"
     public static let msgTypeSMS = "sms_received"
@@ -26,14 +29,11 @@ public enum ProtocolConst {
     public static let msgTypeRulesPut = "rules_put"
     public static let msgTypeRulesState = "rules_state"
     public static let msgTypeLANEndpoints = "lan_endpoints"
-    public static let msgTypeClipOffer = "clip_offer"
-    public static let msgTypeClipPull = "clip_pull"
-    public static let msgTypeClipChunk = "clip_chunk"
-    public static let msgTypeClipPullErr = "clip_pull_err"
     public static let msgTypeHistoryList = "history_list"
     public static let msgTypeHistoryListResp = "history_list_resp"
     public static let msgTypeHistoryAction = "history_action"
     public static let msgTypeHistoryActionResp = "history_action_resp"
+    public static let msgTypePeerInfo = "peer_info"
 
     public static let clipKindText = "text"
     public static let clipKindRTF = "rtf"
@@ -42,10 +42,7 @@ public enum ProtocolConst {
 
     public static let maxClipboardBytes = 10 * 1024 * 1024
     public static let defaultLANMaxClipBytes = 50 * 1024 * 1024
-    public static let lazyPullThreshold = 256 * 1024
-    public static let clipChunkSize = 64 * 1024
     public static let maxLANFrameBytes = 64 * 1024 * 1024
-    public static let noClipLimit = -1
     public static let maxWSMessageBytes = 64 * 1024 * 1024
     public static let maxDecompressedBytes = 128 * 1024 * 1024
     public static let binaryCompressMin = 512
@@ -79,6 +76,9 @@ public struct Envelope: Codable, Sendable {
     public var ciphertext: String?
     public var error_code: String?
     public var error_msg: String?
+    public var peer_pub: String?
+    public var peer_name: String?
+    public var approved: Bool?
 
     public init(
         v: Int = ProtocolConst.version,
@@ -97,7 +97,10 @@ public struct Envelope: Codable, Sendable {
         seq: UInt64? = nil,
         ciphertext: String? = nil,
         error_code: String? = nil,
-        error_msg: String? = nil
+        error_msg: String? = nil,
+        peer_pub: String? = nil,
+        peer_name: String? = nil,
+        approved: Bool? = nil
     ) {
         self.v = v
         self.op = op
@@ -116,6 +119,9 @@ public struct Envelope: Codable, Sendable {
         self.ciphertext = ciphertext
         self.error_code = error_code
         self.error_msg = error_msg
+        self.peer_pub = peer_pub
+        self.peer_name = peer_name
+        self.approved = approved
     }
 }
 
@@ -128,14 +134,12 @@ public struct Payload: Codable, Sendable {
     public var dnd: DoNotDisturbState?
     public var settings: SharedSettings?
     public var lan_endpoints: LANEndpoints?
-    public var clip_offer: ClipOffer?
-    public var clip_pull: ClipPull?
-    public var clip_chunk: ClipChunk?
-    public var clip_pull_err: ClipPullErr?
     public var history_list: HistoryListReq?
     public var history_list_resp: HistoryListResp?
     public var history_action: HistoryAction?
     public var history_action_resp: HistoryActionResp?
+    /// 在端到端通道内附带发送端主机名，让两端设置页显示真实设备名而非十六进制短 ID。
+    public var peer_name: String?
 
     public init(
         type: String,
@@ -146,14 +150,11 @@ public struct Payload: Codable, Sendable {
         dnd: DoNotDisturbState? = nil,
         settings: SharedSettings? = nil,
         lan_endpoints: LANEndpoints? = nil,
-        clip_offer: ClipOffer? = nil,
-        clip_pull: ClipPull? = nil,
-        clip_chunk: ClipChunk? = nil,
-        clip_pull_err: ClipPullErr? = nil,
         history_list: HistoryListReq? = nil,
         history_list_resp: HistoryListResp? = nil,
         history_action: HistoryAction? = nil,
-        history_action_resp: HistoryActionResp? = nil
+        history_action_resp: HistoryActionResp? = nil,
+        peer_name: String? = nil
     ) {
         self.type = type
         self.ts = ts
@@ -163,14 +164,11 @@ public struct Payload: Codable, Sendable {
         self.dnd = dnd
         self.settings = settings
         self.lan_endpoints = lan_endpoints
-        self.clip_offer = clip_offer
-        self.clip_pull = clip_pull
-        self.clip_chunk = clip_chunk
-        self.clip_pull_err = clip_pull_err
         self.history_list = history_list
         self.history_list_resp = history_list_resp
         self.history_action = history_action
         self.history_action_resp = history_action_resp
+        self.peer_name = peer_name
     }
 }
 
@@ -280,77 +278,6 @@ public struct LANEndpoints: Codable, Sendable, Equatable {
     public init(port: UInt16, ips: [String]) {
         self.port = port
         self.ips = ips
-    }
-}
-
-public struct ClipOffer: Codable, Sendable, Equatable {
-    public var offer_id: String
-    public var origin_device_id: String
-    public var kind: String
-    public var mime: String
-    public var size: Int64
-    public var sha256: String
-    public var file_names: [String]?
-    public var text_fallback: String?
-    public var transient: Bool
-    public var expires_at: Int64
-
-    public init(
-        offer_id: String,
-        origin_device_id: String,
-        kind: String,
-        mime: String,
-        size: Int64,
-        sha256: String,
-        file_names: [String]? = nil,
-        text_fallback: String? = nil,
-        transient: Bool,
-        expires_at: Int64
-    ) {
-        self.offer_id = offer_id
-        self.origin_device_id = origin_device_id
-        self.kind = kind
-        self.mime = mime
-        self.size = size
-        self.sha256 = sha256
-        self.file_names = file_names
-        self.text_fallback = text_fallback
-        self.transient = transient
-        self.expires_at = expires_at
-    }
-}
-
-public struct ClipPull: Codable, Sendable, Equatable {
-    public var offer_id: String
-    public var requester_device_id: String?
-
-    public init(offer_id: String, requester_device_id: String? = nil) {
-        self.offer_id = offer_id
-        self.requester_device_id = requester_device_id
-    }
-}
-
-public struct ClipChunk: Codable, Sendable, Equatable {
-    public var offer_id: String
-    public var seq: UInt32
-    public var total_size: Int64
-    public var eof: Bool
-
-    public init(offer_id: String, seq: UInt32, total_size: Int64, eof: Bool) {
-        self.offer_id = offer_id
-        self.seq = seq
-        self.total_size = total_size
-        self.eof = eof
-    }
-}
-
-public struct ClipPullErr: Codable, Sendable, Equatable {
-    public var offer_id: String
-    public var reason: String
-
-    public init(offer_id: String, reason: String) {
-        self.offer_id = offer_id
-        self.reason = reason
     }
 }
 
@@ -505,7 +432,6 @@ public struct SharedSettings: Codable, Sendable, Equatable {
     public var clip_files: Bool
     public var lan_direct_enabled: Bool
     public var lan_max_clip_bytes: Int
-    public var mark_transient: Bool
     public var history_enabled: Bool
     public var history_max_items: Int
     public var history_max_mb: Int
@@ -525,7 +451,6 @@ public struct SharedSettings: Codable, Sendable, Equatable {
         clip_files: Bool = true,
         lan_direct_enabled: Bool = true,
         lan_max_clip_bytes: Int = ProtocolConst.defaultLANMaxClipBytes,
-        mark_transient: Bool = true,
         history_enabled: Bool = false,
         history_max_items: Int = HistoryLimits.defaultItems,
         history_max_mb: Int = HistoryLimits.defaultMegabytes
@@ -544,7 +469,6 @@ public struct SharedSettings: Codable, Sendable, Equatable {
         self.clip_files = clip_files
         self.lan_direct_enabled = lan_direct_enabled
         self.lan_max_clip_bytes = lan_max_clip_bytes
-        self.mark_transient = mark_transient
         self.history_enabled = history_enabled
         self.history_max_items = HistoryLimits.items(history_max_items)
         self.history_max_mb = HistoryLimits.megabytes(history_max_mb)
@@ -565,7 +489,6 @@ public struct SharedSettings: Codable, Sendable, Equatable {
         case clip_files
         case lan_direct_enabled
         case lan_max_clip_bytes
-        case mark_transient
         case history_enabled
         case history_max_items
         case history_max_mb
@@ -587,7 +510,6 @@ public struct SharedSettings: Codable, Sendable, Equatable {
         clip_files = try c.decodeIfPresent(Bool.self, forKey: .clip_files) ?? true
         lan_direct_enabled = try c.decodeIfPresent(Bool.self, forKey: .lan_direct_enabled) ?? true
         lan_max_clip_bytes = try c.decodeIfPresent(Int.self, forKey: .lan_max_clip_bytes) ?? ProtocolConst.defaultLANMaxClipBytes
-        mark_transient = try c.decodeIfPresent(Bool.self, forKey: .mark_transient) ?? true
         history_enabled = try c.decodeIfPresent(Bool.self, forKey: .history_enabled) ?? false
         history_max_items = HistoryLimits.items(try c.decodeIfPresent(Int.self, forKey: .history_max_items) ?? 0)
         history_max_mb = HistoryLimits.megabytes(try c.decodeIfPresent(Int.self, forKey: .history_max_mb) ?? 0)
@@ -628,6 +550,14 @@ public struct PairBundle: Codable, Sendable, Equatable {
     }
 
     public func encodePairingString() throws -> String {
+        let relay = relay_url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !relay.isEmpty && !relay.hasPrefix("wss://") && !relay.hasPrefix("ws://") {
+            throw CryptoEngineError.invalidPairingCode
+        }
+        guard !pair_id.isEmpty,
+              peer_role == ProtocolConst.roleMac || peer_role == ProtocolConst.roleLinux else {
+            throw CryptoEngineError.invalidPairingCode
+        }
         let data = try JSONEncoder().encode(self)
         let b64 = data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
@@ -652,8 +582,11 @@ public struct PairBundle: Codable, Sendable, Equatable {
             throw CryptoEngineError.invalidPairingCode
         }
         let bundle = try JSONDecoder().decode(PairBundle.self, from: data)
-        guard bundle.relay_url.hasPrefix("wss://") || bundle.relay_url.hasPrefix("ws://"),
-              !bundle.pair_id.isEmpty,
+        let relay = bundle.relay_url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !relay.isEmpty && !relay.hasPrefix("wss://") && !relay.hasPrefix("ws://") {
+            throw CryptoEngineError.invalidPairingCode
+        }
+        guard !bundle.pair_id.isEmpty,
               bundle.peer_role == ProtocolConst.roleMac || bundle.peer_role == ProtocolConst.roleLinux else {
             throw CryptoEngineError.invalidPairingCode
         }
@@ -661,7 +594,19 @@ public struct PairBundle: Codable, Sendable, Equatable {
     }
 }
 
-public struct AgentConfig: Codable, Sendable {
+public struct LinuxPeerInfo: Sendable, Equatable {
+    public var deviceID: String
+    public var name: String
+    public var pub: String
+
+    public init(deviceID: String, name: String, pub: String) {
+        self.deviceID = deviceID
+        self.name = name
+        self.pub = pub
+    }
+}
+
+public struct AgentConfig: Codable, Sendable, Equatable {
     public static let defaultIgnoredApps = [
         "com.1password.1password",
         "com.agilebits.onepassword7",
@@ -671,10 +616,16 @@ public struct AgentConfig: Codable, Sendable {
     ]
 
     public var relay_url: String
+    /// 关闭后只走局域网。旧配置没写这个字段时，有中继地址才视为开启。
+    public var relay_enabled: Bool
+    /// 0 表示自动选端口。大于 0 时局域网监听固定在这个 TCP 端口。
+    public var lan_port: UInt16
     public var pair_id: String
     public var peer_pub: String
     /// 除第一台之外的 Linux 公钥。每把密钥单独一条端到端会话。
     public var linux_pubs: [String]
+    /// 设备号到显示名。旧配置没有这个字段时当作空表。
+    public var linux_names: [String: String]
     public var ignored_apps: [String]
     public var max_clip_bytes: Int
     public var enable_clipboard: Bool
@@ -692,7 +643,6 @@ public struct AgentConfig: Codable, Sendable {
     public var clip_files: Bool
     public var lan_direct_enabled: Bool
     public var lan_max_clip_bytes: Int
-    public var mark_transient: Bool
     public var history_enabled: Bool
     public var history_max_items: Int
     public var history_max_mb: Int
@@ -701,7 +651,10 @@ public struct AgentConfig: Codable, Sendable {
         relay_url: String,
         pair_id: String,
         peer_pub: String,
+        relay_enabled: Bool? = nil,
+        lan_port: UInt16 = 0,
         linux_pubs: [String] = [],
+        linux_names: [String: String] = [:],
         ignored_apps: [String] = AgentConfig.defaultIgnoredApps,
         max_clip_bytes: Int = ProtocolConst.maxClipboardBytes,
         enable_clipboard: Bool = true,
@@ -717,15 +670,21 @@ public struct AgentConfig: Codable, Sendable {
         clip_files: Bool = true,
         lan_direct_enabled: Bool = true,
         lan_max_clip_bytes: Int = ProtocolConst.defaultLANMaxClipBytes,
-        mark_transient: Bool = true,
         history_enabled: Bool = false,
         history_max_items: Int = HistoryLimits.defaultItems,
         history_max_mb: Int = HistoryLimits.defaultMegabytes
     ) {
         self.relay_url = relay_url
+        if let relay_enabled {
+            self.relay_enabled = relay_enabled
+        } else {
+            self.relay_enabled = !relay_url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        self.lan_port = lan_port
         self.pair_id = pair_id
         self.peer_pub = peer_pub
         self.linux_pubs = linux_pubs
+        self.linux_names = linux_names
         self.ignored_apps = ignored_apps
         self.max_clip_bytes = max_clip_bytes
         self.enable_clipboard = enable_clipboard
@@ -741,7 +700,6 @@ public struct AgentConfig: Codable, Sendable {
         self.clip_files = clip_files
         self.lan_direct_enabled = lan_direct_enabled
         self.lan_max_clip_bytes = lan_max_clip_bytes
-        self.mark_transient = mark_transient
         self.history_enabled = history_enabled
         self.history_max_items = HistoryLimits.items(history_max_items)
         self.history_max_mb = HistoryLimits.megabytes(history_max_mb)
@@ -749,9 +707,12 @@ public struct AgentConfig: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case relay_url
+        case relay_enabled
+        case lan_port
         case pair_id
         case peer_pub
         case linux_pubs
+        case linux_names
         case ignored_apps
         case max_clip_bytes
         case enable_clipboard
@@ -767,7 +728,6 @@ public struct AgentConfig: Codable, Sendable {
         case clip_files
         case lan_direct_enabled
         case lan_max_clip_bytes
-        case mark_transient
         case history_enabled
         case history_max_items
         case history_max_mb
@@ -777,9 +737,16 @@ public struct AgentConfig: Codable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         relay_url = try container.decode(String.self, forKey: .relay_url)
+        if container.contains(.relay_enabled) {
+            relay_enabled = try container.decode(Bool.self, forKey: .relay_enabled)
+        } else {
+            relay_enabled = !relay_url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        lan_port = try container.decodeIfPresent(UInt16.self, forKey: .lan_port) ?? 0
         pair_id = try container.decode(String.self, forKey: .pair_id)
         peer_pub = try container.decode(String.self, forKey: .peer_pub)
         linux_pubs = try container.decodeIfPresent([String].self, forKey: .linux_pubs) ?? []
+        linux_names = try container.decodeIfPresent([String: String].self, forKey: .linux_names) ?? [:]
         ignored_apps = try container.decodeIfPresent([String].self, forKey: .ignored_apps) ?? Self.defaultIgnoredApps
         max_clip_bytes = try container.decodeIfPresent(Int.self, forKey: .max_clip_bytes) ?? ProtocolConst.maxClipboardBytes
         enable_clipboard = try container.decodeIfPresent(Bool.self, forKey: .enable_clipboard) ?? true
@@ -795,7 +762,6 @@ public struct AgentConfig: Codable, Sendable {
         clip_files = try container.decodeIfPresent(Bool.self, forKey: .clip_files) ?? true
         lan_direct_enabled = try container.decodeIfPresent(Bool.self, forKey: .lan_direct_enabled) ?? true
         lan_max_clip_bytes = try container.decodeIfPresent(Int.self, forKey: .lan_max_clip_bytes) ?? ProtocolConst.defaultLANMaxClipBytes
-        mark_transient = try container.decodeIfPresent(Bool.self, forKey: .mark_transient) ?? true
         history_enabled = try container.decodeIfPresent(Bool.self, forKey: .history_enabled) ?? false
         history_max_items = HistoryLimits.items(try container.decodeIfPresent(Int.self, forKey: .history_max_items) ?? 0)
         history_max_mb = HistoryLimits.megabytes(try container.decodeIfPresent(Int.self, forKey: .history_max_mb) ?? 0)
@@ -804,9 +770,12 @@ public struct AgentConfig: Codable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(relay_url, forKey: .relay_url)
+        try container.encode(relay_enabled, forKey: .relay_enabled)
+        try container.encode(lan_port, forKey: .lan_port)
         try container.encode(pair_id, forKey: .pair_id)
         try container.encode(peer_pub, forKey: .peer_pub)
         try container.encode(linux_pubs, forKey: .linux_pubs)
+        try container.encode(linux_names, forKey: .linux_names)
         try container.encode(ignored_apps, forKey: .ignored_apps)
         try container.encode(max_clip_bytes, forKey: .max_clip_bytes)
         try container.encode(enable_clipboard, forKey: .enable_clipboard)
@@ -822,7 +791,6 @@ public struct AgentConfig: Codable, Sendable {
         try container.encode(clip_files, forKey: .clip_files)
         try container.encode(lan_direct_enabled, forKey: .lan_direct_enabled)
         try container.encode(lan_max_clip_bytes, forKey: .lan_max_clip_bytes)
-        try container.encode(mark_transient, forKey: .mark_transient)
         try container.encode(history_enabled, forKey: .history_enabled)
         try container.encode(history_max_items, forKey: .history_max_items)
         try container.encode(history_max_mb, forKey: .history_max_mb)
@@ -844,7 +812,6 @@ public struct AgentConfig: Codable, Sendable {
             clip_files: clip_files,
             lan_direct_enabled: lan_direct_enabled,
             lan_max_clip_bytes: lan_max_clip_bytes,
-            mark_transient: mark_transient,
             history_enabled: history_enabled,
             history_max_items: history_max_items,
             history_max_mb: history_max_mb
@@ -865,7 +832,6 @@ public struct AgentConfig: Codable, Sendable {
         next.clip_files = shared.clip_files
         next.lan_direct_enabled = shared.lan_direct_enabled
         next.lan_max_clip_bytes = shared.lan_max_clip_bytes > 0 ? shared.lan_max_clip_bytes : next.lan_max_clip_bytes
-        next.mark_transient = shared.mark_transient
         next.history_enabled = shared.history_enabled
         next.history_max_items = HistoryLimits.items(shared.history_max_items)
         next.history_max_mb = HistoryLimits.megabytes(shared.history_max_mb)
@@ -877,11 +843,69 @@ public struct AgentConfig: Codable, Sendable {
     }
 
     public func pinnedLinuxKeys() -> [String] {
-        var keys = [peer_pub]
-        for key in linux_pubs where !keys.contains(key) {
-            keys.append(key)
+        var keys: [String] = []
+        for key in [peer_pub] + linux_pubs {
+            let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || keys.contains(trimmed) { continue }
+            keys.append(trimmed)
         }
         return keys
+    }
+
+    /// 已配对 Linux 的设备号、显示名和公钥。名字缺失时为空字符串。
+    public func linuxPeers() -> [LinuxPeerInfo] {
+        var peers: [LinuxPeerInfo] = []
+        for key in pinnedLinuxKeys() {
+            guard let pub = try? IdentityKeyPair.parsePublicKey(base64: key) else { continue }
+            let deviceID = IdentityKeyPair.deviceID(fromPublicKey: pub.rawRepresentation)
+            peers.append(LinuxPeerInfo(deviceID: deviceID, name: linux_names[deviceID] ?? "", pub: key))
+        }
+        return peers
+    }
+
+    /// 记下新的 Linux 公钥和显示名。第一把有效公钥放在 peer_pub，其余追加到 linux_pubs。
+    public func addingLinuxPeer(pub: String, name: String) -> AgentConfig {
+        var next = self
+        let trimmed = pub.trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if next.peer_pub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            next.peer_pub = trimmed
+        } else if next.peer_pub != trimmed && !next.linux_pubs.contains(trimmed) {
+            next.linux_pubs.append(trimmed)
+        }
+        if let key = try? IdentityKeyPair.parsePublicKey(base64: trimmed) {
+            let deviceID = IdentityKeyPair.deviceID(fromPublicKey: key.rawRepresentation)
+            if !display.isEmpty {
+                next.linux_names[deviceID] = display
+            }
+        }
+        return next
+    }
+
+    /// 按设备号移除一台 Linux。删掉的是 peer_pub 时，用下一把公钥顶上。
+    /// 最后一台也删掉后，公钥列表清空，其余配置仍保留。
+    public func removingLinuxPeer(deviceID: String) -> AgentConfig {
+        var next = self
+        let target = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        var kept: [String] = []
+        for key in pinnedLinuxKeys() {
+            guard let pub = try? IdentityKeyPair.parsePublicKey(base64: key) else {
+                kept.append(key)
+                continue
+            }
+            let id = IdentityKeyPair.deviceID(fromPublicKey: pub.rawRepresentation)
+            if id == target { continue }
+            kept.append(key)
+        }
+        if kept.isEmpty {
+            next.peer_pub = ""
+            next.linux_pubs = []
+        } else {
+            next.peer_pub = kept[0]
+            next.linux_pubs = Array(kept.dropFirst())
+        }
+        next.linux_names.removeValue(forKey: target)
+        return next
     }
 
     /// 配对串的对端必须是 Linux。Mac 自己发出的配对串不能写回本机。
@@ -901,10 +925,12 @@ public struct AgentConfig: Codable, Sendable {
     ) throws -> (config: AgentConfig, fingerprint: String) {
         let peer = try IdentityKeyPair.parsePublicKey(base64: peerPub)
         let fingerprint = IdentityKeyPair.pairFingerprint(pubA: localPublicKey, pubB: peer.rawRepresentation)
+        let relayOn = !relayURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if var current = existing, current.relay_url == relayURL, current.pair_id == pairID {
             if current.peer_pub != peerPub && !current.linux_pubs.contains(peerPub) {
                 current.linux_pubs.append(peerPub)
             }
+            current.relay_enabled = relayOn
             return (current, fingerprint)
         }
         return (

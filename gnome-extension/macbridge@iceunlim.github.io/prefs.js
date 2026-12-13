@@ -19,14 +19,69 @@ export default class MacBridgePreferences extends ExtensionPreferences {
         installResultColors();
 
         const relayPage = new Adw.PreferencesPage({
-            title: this._t('gnome.prefs.server'),
+            title: this._t('gnome.prefs.connection'),
             icon_name: 'network-transmit-receive-symbolic',
         });
-        const relayGroup = new Adw.PreferencesGroup();
+        this._lanGroup = new Adw.PreferencesGroup({
+            title: this._t('gnome.prefs.lan_group'),
+            description: this._t('gnome.prefs.lan_peer_sub'),
+        });
+        const scan = new Gtk.Button({
+            label: this._t('gnome.prefs.scan'),
+            valign: Gtk.Align.CENTER,
+        });
+        scan.connect('clicked', () => this._send({type: 'control', action: 'scan_lan'}));
+        this._lanGroup.set_header_suffix(scan);
+        this._pairBanner = new Adw.ActionRow({
+            title: '',
+            visible: false,
+        });
+        this._lanGroup.add(this._pairBanner);
+        this._lanPeer = new Adw.EntryRow({
+            title: this._t('gnome.prefs.lan_peer'),
+            show_apply_button: false,
+        });
+        this._lanPeer.set_tooltip_text(this._t('gnome.prefs.lan_peer_sub'));
+        const pairManual = new Gtk.Button({
+            label: this._t('gnome.prefs.pair'),
+            valign: Gtk.Align.CENTER,
+        });
+        pairManual.connect('clicked', () => this._pairManual());
+        this._lanPeer.add_suffix(pairManual);
+        this._lanGroup.add(this._lanPeer);
+        this._dynamicRows = [];
+        this._discovered = [];
+        this._trusted = [];
+        this._connectedIDs = [];
+        this._pairing = false;
+        relayPage.add(this._lanGroup);
+
+        this._loadingConfig = false;
+        this._savedRelayEnabled = false;
+        this._savedRelayURL = '';
+        this._savedRulesKey = null;
+
+        const relayGroup = new Adw.PreferencesGroup({title: this._t('gnome.prefs.relay_group')});
+        this._relayEnabled = new Adw.SwitchRow({
+            title: this._t('gnome.prefs.relay_enabled'),
+            subtitle: this._t('gnome.prefs.relay_enabled_sub'),
+            active: false,
+        });
+        this._relayEnabled.connect('notify::active', () => {
+            if (this._relayRow)
+                this._relayRow.visible = this._relayEnabled.active;
+            if (!this._loadingConfig)
+                this._commitConnection(false);
+        });
+        relayGroup.add(this._relayEnabled);
         this._relay = new Adw.EntryRow({
             title: this._t('gnome.prefs.server'),
             show_apply_button: false,
         });
+        this._relay.connect('entry-activated', () => this._commitConnection(true));
+        const relayFocus = new Gtk.EventControllerFocus();
+        relayFocus.connect('leave', () => this._commitConnection(true));
+        this._relay.add_controller(relayFocus);
         const test = new Gtk.Button({
             label: this._t('gnome.prefs.test'),
             valign: Gtk.Align.CENTER,
@@ -41,21 +96,21 @@ export default class MacBridgePreferences extends ExtensionPreferences {
         });
         this._relay.add_suffix(this._testResult);
         this._relay.add_suffix(test);
-        relayGroup.add(this._relay);
+        this._relayRow = this._relay;
+        this._relayRow.visible = false;
+        relayGroup.add(this._relayRow);
         relayPage.add(relayGroup);
-        relayPage.add(saveGroup(saveButton(this._t('gnome.prefs.save'), () => this._saveRelay())));
 
         const otpPage = new Adw.PreferencesPage({
             title: this._t('gnome.prefs.otp'),
             icon_name: 'dialog-password-symbolic',
         });
-        this._patterns = textView();
-        this._keywords = textView();
-        this._excluded = textView();
+        this._patterns = textView(() => this._commitRules());
+        this._keywords = textView(() => this._commitRules());
+        this._excluded = textView(() => this._commitRules());
         otpPage.add(editorGroup(this._t('gnome.prefs.patterns'), this._patterns, this._t('gnome.prefs.placeholder_patterns'), 96));
         otpPage.add(editorGroup(this._t('gnome.prefs.keywords'), this._keywords, this._t('gnome.prefs.placeholder_keywords'), 72));
         otpPage.add(editorGroup(this._t('gnome.prefs.excluded'), this._excluded, this._t('gnome.prefs.placeholder_excluded'), 72));
-        otpPage.add(saveGroup(saveButton(this._t('gnome.prefs.save'), () => this._saveRules())));
 
         const updatePage = this._buildUpdatePage(window);
 
@@ -64,6 +119,8 @@ export default class MacBridgePreferences extends ExtensionPreferences {
         window.add(updatePage);
         this._cancellable = new Gio.Cancellable();
         window.connect('close-request', () => {
+            this._commitConnection(false);
+            this._commitRules();
             this._shutdown();
         });
         this._connect();
@@ -128,6 +185,21 @@ export default class MacBridgePreferences extends ExtensionPreferences {
         } catch (_err) {
             return;
         }
+        if (msg.type === 'status') {
+            this._renderPeers();
+            return;
+        }
+        if (msg.type === 'lan_peers') {
+            this._discovered = Array.isArray(msg.discovered_peers) ? msg.discovered_peers : [];
+            this._trusted = Array.isArray(msg.trusted_peers) ? msg.trusted_peers : [];
+            this._connectedIDs = Array.isArray(msg.connected_ids) ? msg.connected_ids : [];
+            this._renderPeers();
+            return;
+        }
+        if (msg.type === 'pair_status') {
+            this._applyPairStatus(msg);
+            return;
+        }
         if (msg.type === 'update_status' && msg.update) {
             this._applyUpdateStatus(msg.update);
             return;
@@ -143,13 +215,25 @@ export default class MacBridgePreferences extends ExtensionPreferences {
         }
         if (msg.type !== 'config')
             return;
-        if (typeof msg.relay_url === 'string')
+        this._loadingConfig = true;
+        if (typeof msg.relay_url === 'string' && this._relay) {
             this._relay.set_text(msg.relay_url);
+            this._savedRelayURL = msg.relay_url.trim();
+        }
+        if (this._relayEnabled && this._relayRow) {
+            const enabled = typeof msg.relay_enabled === 'boolean'
+                ? msg.relay_enabled
+                : (typeof msg.relay_url === 'string' && msg.relay_url.trim() !== '');
+            this._relayEnabled.active = enabled;
+            this._relayRow.visible = enabled;
+            this._savedRelayEnabled = enabled;
+        }
         if (typeof msg.auto_check_updates === 'boolean' && this._autoCheckRow) {
             this._updatingAutoCheck = true;
             this._autoCheckRow.active = msg.auto_check_updates;
             this._updatingAutoCheck = false;
         }
+        this._loadingConfig = false;
         if (!msg.settings)
             return;
         const settings = msg.settings;
@@ -157,6 +241,7 @@ export default class MacBridgePreferences extends ExtensionPreferences {
         setText(this._patterns, (settings.otp_patterns || []).join('\n'));
         setText(this._keywords, (settings.otp_keywords || []).join('\n'));
         setText(this._excluded, (settings.otp_excluded_numbers || []).join('\n'));
+        this._savedRulesKey = this._rulesKey();
     }
 
     _buildUpdatePage(window) {
@@ -277,22 +362,142 @@ export default class MacBridgePreferences extends ExtensionPreferences {
         this._updateStatusRow.subtitle = subtitle;
     }
 
-    _saveRelay() {
-        const relay = this._relay.get_text().trim();
-        if (!healthURL(relay)) {
-            this._showTest(false, this._t('gnome.prefs.relay_invalid'));
-            this._toast(this._t('gnome.prefs.relay_invalid'));
+    _applyPairStatus(msg) {
+        const state = msg.pair_state || '';
+        this._pairing = state === 'pending';
+        if (!this._pairBanner)
+            return;
+        if (state === 'pending' && msg.pair_code) {
+            this._pairBanner.title = this._t('gnome.prefs.pair_code').replace('%s', msg.pair_code);
+            this._pairBanner.visible = true;
             return;
         }
-        if (this._send({type: 'config_update', relay_url: relay}))
-            this._toast(this._t('gnome.prefs.relay_saved'));
+        if (state === 'paired') {
+            this._pairBanner.visible = false;
+            this._toast(this._t('gnome.prefs.pair_ok').replace('%s', msg.peer_name || ''));
+            return;
+        }
+        if (state === 'rejected') {
+            this._pairBanner.title = this._t('gnome.prefs.pair_rejected');
+            this._pairBanner.visible = true;
+            return;
+        }
+        if (state === 'failed') {
+            this._pairBanner.title = this._t('gnome.prefs.pair_failed').replace('%s', msg.error || '');
+            this._pairBanner.visible = true;
+        }
     }
 
-    _saveRules() {
-        if (!this._settings) {
-            this._notify(this._t('gnome.prefs.mac_offline_read'));
+    _renderPeers() {
+        if (!this._lanGroup)
+            return;
+        const rows = this._dynamicRows || [];
+        for (let i = 0; i < rows.length; i++)
+            this._lanGroup.remove(rows[i]);
+        this._dynamicRows = [];
+        if (this._lanPeer)
+            this._lanGroup.remove(this._lanPeer);
+        const trusted = this._trusted || [];
+        const trustedIDs = {};
+        for (let i = 0; i < trusted.length; i++) {
+            const peer = trusted[i];
+            if (peer && peer.device_id)
+                trustedIDs[peer.device_id] = true;
+            this._addPeerRow(peer, true);
+        }
+        const discovered = this._discovered || [];
+        for (let i = 0; i < discovered.length; i++) {
+            const peer = discovered[i];
+            if (!peer || trustedIDs[peer.device_id])
+                continue;
+            this._addPeerRow(peer, false);
+        }
+        if (this._lanPeer)
+            this._lanGroup.add(this._lanPeer);
+    }
+
+    _addPeerRow(peer, paired) {
+        const name = peer.name || String(peer.device_id || '').slice(0, 8) || this._t('gnome.prefs.lan_peer');
+        let subtitle = '';
+        if (paired) {
+            const online = (this._connectedIDs || []).indexOf(peer.device_id) >= 0;
+            subtitle = online ? this._t('gnome.connected') : this._t('gnome.prefs.paired');
+        } else {
+            subtitle = `${peer.host}:${peer.port}`;
+        }
+        const row = new Adw.ActionRow({title: name, subtitle: subtitle});
+        const button = new Gtk.Button({
+            label: this._t(paired ? 'gnome.prefs.remove' : 'gnome.prefs.pair'),
+            valign: Gtk.Align.CENTER,
+        });
+        button.connect('clicked', () => {
+            if (paired) {
+                this._send({type: 'unpair_mac', device_id: peer.device_id});
+                return;
+            }
+            if (this._pairing)
+                return;
+            this._send({type: 'pair_lan', host: peer.host, port: peer.port});
+        });
+        row.add_suffix(button);
+        this._lanGroup.add(row);
+        this._dynamicRows.push(row);
+    }
+
+    _pairManual() {
+        const raw = this._lanPeer ? this._lanPeer.get_text().trim() : '';
+        if (!validLANPeer(raw)) {
+            this._toast(this._t('gnome.prefs.lan_peer_invalid'));
             return;
         }
+        const idx = raw.lastIndexOf(':');
+        const host = raw.slice(0, idx);
+        const port = Number(raw.slice(idx + 1));
+        if (this._pairing)
+            return;
+        this._send({type: 'pair_lan', host, port});
+    }
+
+    _commitConnection(showInvalid) {
+        if (this._loadingConfig || this._closing)
+            return;
+        const relayOn = Boolean(this._relayEnabled && this._relayEnabled.active);
+        const relay = this._relay ? this._relay.get_text().trim() : '';
+        const urlOK = Boolean(healthURL(relay));
+        if (relayOn && !urlOK) {
+            if (showInvalid && relay !== '')
+                this._showTest(false, this._t('gnome.prefs.relay_invalid'));
+            return;
+        }
+        if (relayOn === this._savedRelayEnabled && (!relayOn || relay === this._savedRelayURL))
+            return;
+        const msg = {
+            type: 'config_update',
+            relay_enabled: relayOn,
+        };
+        if (urlOK)
+            msg.relay_url = relay;
+        if (this._send(msg)) {
+            this._savedRelayEnabled = relayOn;
+            if (urlOK)
+                this._savedRelayURL = relay;
+        }
+    }
+
+    _rulesKey() {
+        return JSON.stringify({
+            p: lines(getText(this._patterns)),
+            k: lines(getText(this._keywords)),
+            e: lines(getText(this._excluded)),
+        });
+    }
+
+    _commitRules() {
+        if (this._loadingConfig || this._closing || !this._settings)
+            return;
+        const nextKey = this._rulesKey();
+        if (nextKey === this._savedRulesKey)
+            return;
         const keywords = lines(getText(this._keywords));
         const nextSettings = Object.assign({}, this._settings, {
             otp_patterns: lines(getText(this._patterns)),
@@ -300,7 +505,7 @@ export default class MacBridgePreferences extends ExtensionPreferences {
             otp_excluded_numbers: lines(getText(this._excluded)),
         });
         if (this._send({type: 'config_update', settings: nextSettings}))
-            this._toast(this._t('gnome.prefs.rules_pending'));
+            this._savedRulesKey = nextKey;
     }
 
     _testRelay() {
@@ -400,7 +605,7 @@ export default class MacBridgePreferences extends ExtensionPreferences {
     }
 }
 
-function textView() {
+function textView(onBlur) {
     const view = new Gtk.TextView({
         monospace: true,
         css_classes: ['macbridge-input'],
@@ -410,33 +615,12 @@ function textView() {
         left_margin: 10,
         right_margin: 10,
     });
+    if (onBlur) {
+        const focus = new Gtk.EventControllerFocus();
+        focus.connect('leave', onBlur);
+        view.add_controller(focus);
+    }
     return view;
-}
-
-function saveGroup(save) {
-    const box = new Gtk.Box({
-        orientation: Gtk.Orientation.HORIZONTAL,
-        margin_top: 6,
-        margin_bottom: 6,
-        margin_start: 12,
-        margin_end: 12,
-    });
-    save.hexpand = true;
-    box.append(save);
-    const group = new Adw.PreferencesGroup();
-    group.add(box);
-    return group;
-}
-
-function saveButton(label, onClick) {
-    const button = new Gtk.Button({
-        label,
-        hexpand: false,
-        halign: Gtk.Align.END,
-        css_classes: ['suggested-action'],
-    });
-    button.connect('clicked', onClick);
-    return button;
 }
 
 function editorGroup(title, view, placeholder, height) {
@@ -479,6 +663,14 @@ function editorGroup(title, view, placeholder, height) {
     row.set_child(overlay);
     group.add(row);
     return group;
+}
+
+function validLANPeer(raw) {
+    const match = /^(.+):(\d+)$/.exec(String(raw || '').trim());
+    if (!match || !match[1])
+        return false;
+    const port = Number(match[2]);
+    return Number.isInteger(port) && port > 0 && port <= 65535;
 }
 
 function healthURL(relay) {

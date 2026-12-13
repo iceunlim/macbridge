@@ -83,6 +83,48 @@ public struct IdentityKeyPair: Sendable {
         return data
     }
 
+    /// 局域网配对请求的签名原文：域前缀加挑战 nonce。时间戳另查，不写进原文。
+    public static func pairRequestSignData(nonce: Data) -> Data {
+        var data = Data("macbridge-pair-req-v1\n".utf8)
+        data.append(nonce)
+        return data
+    }
+
+    /// Mac 回复 pair_pending 时，对同一 nonce 和 Linux 设备号签名。
+    public static func pairPendingSignData(nonce: Data, linuxDeviceID: String) -> Data {
+        var data = Data("macbridge-pair-pending-v1\n".utf8)
+        data.append(nonce)
+        data.append(Data(linuxDeviceID.utf8))
+        return data
+    }
+
+    public func signPairRequest(nonce: Data) throws -> String {
+        let sig = try privateKey.signature(for: Self.pairRequestSignData(nonce: nonce))
+        return sig.base64EncodedString()
+    }
+
+    public static func verifyPairRequest(pub: Curve25519.Signing.PublicKey, nonce: Data, sigBase64: String) throws {
+        try verifyDetached(pub: pub, message: pairRequestSignData(nonce: nonce), sigBase64: sigBase64)
+    }
+
+    public func signPairPending(nonce: Data, linuxDeviceID: String) throws -> String {
+        let sig = try privateKey.signature(for: Self.pairPendingSignData(nonce: nonce, linuxDeviceID: linuxDeviceID))
+        return sig.base64EncodedString()
+    }
+
+    public static func verifyPairPending(pub: Curve25519.Signing.PublicKey, nonce: Data, linuxDeviceID: String, sigBase64: String) throws {
+        try verifyDetached(pub: pub, message: pairPendingSignData(nonce: nonce, linuxDeviceID: linuxDeviceID), sigBase64: sigBase64)
+    }
+
+    private static func verifyDetached(pub: Curve25519.Signing.PublicKey, message: Data, sigBase64: String) throws {
+        guard let sig = Data(base64Encoded: sigBase64), sig.count == 64 else {
+            throw CryptoEngineError.invalidSignature
+        }
+        guard pub.isValidSignature(sig, for: message) else {
+            throw CryptoEngineError.invalidSignature
+        }
+    }
+
     public func signAuthChallenge(nonce: Data, pairID: String, ts: Int64) throws -> String {
         let msg = Self.buildAuthSignData(nonce: nonce, pairID: pairID, deviceID: deviceID, ts: ts)
         let sig = try privateKey.signature(for: msg)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 const (
@@ -25,6 +26,9 @@ const (
 	OpError         = "error"
 	OpLANPing       = "lan_ping"
 	OpLANPong       = "lan_pong"
+	OpPairRequest   = "pair_request"
+	OpPairPending   = "pair_pending"
+	OpPairResponse  = "pair_response"
 
 	MsgTypeClipboard         = "clipboard_sync"
 	MsgTypeSMS               = "sms_received"
@@ -34,14 +38,11 @@ const (
 	MsgTypeRulesPut          = "rules_put"
 	MsgTypeRulesState        = "rules_state"
 	MsgTypeLANEndpoints      = "lan_endpoints"
-	MsgTypeClipOffer         = "clip_offer"
-	MsgTypeClipPull          = "clip_pull"
-	MsgTypeClipChunk         = "clip_chunk"
-	MsgTypeClipPullErr       = "clip_pull_err"
 	MsgTypeHistoryList       = "history_list"
 	MsgTypeHistoryListResp   = "history_list_resp"
 	MsgTypeHistoryAction     = "history_action"
 	MsgTypeHistoryActionResp = "history_action_resp"
+	MsgTypePeerInfo          = "peer_info"
 
 	ClipKindText  = "text"
 	ClipKindRTF   = "rtf"
@@ -49,11 +50,8 @@ const (
 	ClipKindFiles = "files"
 
 	MaxClipboardBytes      = 10 * 1024 * 1024  // 10 MiB，中继直接同步默认上限
-	DefaultLANMaxClipBytes = 50 * 1024 * 1024  // 50 MiB，局域网直接同步默认上限（超此大小走不设总上限的 Lazy Pull）
-	LazyPullThreshold      = 256 * 1024        // OfferStore/OfferPuller 落盘阈值
-	ClipChunkSize          = 64 * 1024         // clip_chunk 正文上限
+	DefaultLANMaxClipBytes = 50 * 1024 * 1024  // 50 MiB，局域网直接同步默认上限
 	MaxLANFrameBytes       = 64 * 1024 * 1024  // 局域网 TCP 单帧上限
-	NoClipLimit            = -1                // 局域网 Lazy Pull 不设总上限
 	MaxEnvelopeBytes       = 16 * 1024 * 1024  // 旧 JSON 信封上限，仅作兼容参考
 	MaxWSMessageBytes      = 64 * 1024 * 1024  // WebSocket 单帧上限，容纳二进制剪贴板
 	MaxDecompressedBytes   = 128 * 1024 * 1024 // 解压后硬上限，挡住 zip bomb
@@ -83,6 +81,10 @@ type Envelope struct {
 	Ciphertext string `json:"ciphertext,omitempty"`
 	ErrorCode  string `json:"error_code,omitempty"`
 	ErrorMsg   string `json:"error_msg,omitempty"`
+	// 局域网配对。peer_pub 是对端长期公钥，approved 只出现在 pair_response。
+	PeerPub  string `json:"peer_pub,omitempty"`
+	PeerName string `json:"peer_name,omitempty"`
+	Approved *bool  `json:"approved,omitempty"`
 }
 
 // Payload 是端到端加密后内部明文的统一容器。
@@ -95,14 +97,12 @@ type Payload struct {
 	DND               *DoNotDisturbState `json:"dnd,omitempty"`
 	Settings          *SharedSettings    `json:"settings,omitempty"`
 	LAN               *LANEndpoints      `json:"lan_endpoints,omitempty"`
-	ClipOffer         *ClipOffer         `json:"clip_offer,omitempty"`
-	ClipPull          *ClipPull          `json:"clip_pull,omitempty"`
-	ClipChunk         *ClipChunk         `json:"clip_chunk,omitempty"`
-	ClipPullErr       *ClipPullErr       `json:"clip_pull_err,omitempty"`
 	HistoryList       *HistoryListReq    `json:"history_list,omitempty"`
 	HistoryListResp   *HistoryListResp   `json:"history_list_resp,omitempty"`
 	HistoryAction     *HistoryAction     `json:"history_action,omitempty"`
 	HistoryActionResp *HistoryActionResp `json:"history_action_resp,omitempty"`
+	// PeerName 在端到端通道里附带本机显示名称（如 Mac 主机名或 Linux 主机名），用于更新设置页的友好设备名。
+	PeerName string `json:"peer_name,omitempty"`
 }
 
 // DoNotDisturbState 是 Mac 静音状态。true 表示勿扰或睡眠专注打开。
@@ -126,10 +126,9 @@ type SharedSettings struct {
 	ClipRTF   *bool `json:"clip_rtf,omitempty"`
 	ClipImage *bool `json:"clip_image,omitempty"`
 	ClipFiles *bool `json:"clip_files,omitempty"`
-	// 局域网直连与懒拉取。nil / 非正数表示沿用默认：直连开启、上限 200 MiB、标记临时内容。
+	// 局域网直连默认开启。上限非正数时用 DefaultLANMaxClipBytes。
 	LANDirectEnabled *bool `json:"lan_direct_enabled,omitempty"`
 	LANMaxClipBytes  int   `json:"lan_max_clip_bytes,omitempty"`
-	MarkTransient    *bool `json:"mark_transient,omitempty"`
 	// 剪贴板历史默认关闭。省略 history_enabled 时为 false。条数和容量在读取时夹紧。
 	HistoryEnabled  bool `json:"history_enabled"`
 	HistoryMaxItems int  `json:"history_max_items"`
@@ -162,9 +161,6 @@ func (s SharedSettings) LANClipLimit() int {
 	}
 	return s.LANMaxClipBytes
 }
-
-// MarkTransientEnabled 报告大块剪贴板是否标记为临时内容，避免第三方历史工具自动拉取。省略时为 true。
-func (s SharedSettings) MarkTransientEnabled() bool { return boolEnabled(s.MarkTransient) }
 
 // NormalizeHistoryItems 把条数夹到 10…1000。非正数视为未设置，返回默认 100。
 func NormalizeHistoryItems(n int) int {
@@ -257,40 +253,6 @@ type LANEndpoints struct {
 	IPs  []string `json:"ips"`
 }
 
-// ClipOffer 只携带元数据。正文留在发送方，对端真正读取时再 clip_pull。
-type ClipOffer struct {
-	OfferID        string   `json:"offer_id"`
-	OriginDeviceID string   `json:"origin_device_id"`
-	Kind           string   `json:"kind"`
-	MIME           string   `json:"mime"`
-	Size           int64    `json:"size"`
-	SHA256         string   `json:"sha256"`
-	FileNames      []string `json:"file_names,omitempty"`
-	TextFallback   string   `json:"text_fallback,omitempty"`
-	Transient      bool     `json:"transient"`
-	ExpiresAt      int64    `json:"expires_at"`
-}
-
-// ClipPull 向 offer 的持有者请求正文。requester 供 Mac 在多台 Linux 之间转发时识别要回给谁。
-type ClipPull struct {
-	OfferID           string `json:"offer_id"`
-	RequesterDeviceID string `json:"requester_device_id,omitempty"`
-}
-
-// ClipChunk 的正文不在 JSON 里，而在二进制内层的 body 中，单片不超过 ClipChunkSize。
-type ClipChunk struct {
-	OfferID   string `json:"offer_id"`
-	Seq       uint32 `json:"seq"`
-	TotalSize int64  `json:"total_size"`
-	EOF       bool   `json:"eof"`
-}
-
-// ClipPullErr 表示 offer 不存在、已过期或校验失败。
-type ClipPullErr struct {
-	OfferID string `json:"offer_id"`
-	Reason  string `json:"reason"`
-}
-
 // ValidClipKind 报告 kind 是否是协议约定的四种之一。
 func ValidClipKind(kind string) bool {
 	switch kind {
@@ -374,27 +336,9 @@ func ValidatePayload(p *Payload) error {
 		if p.LAN == nil {
 			return errors.New("lan endpoints missing")
 		}
-	case MsgTypeClipOffer:
-		if p.ClipOffer == nil || p.ClipOffer.OfferID == "" || p.ClipOffer.OriginDeviceID == "" || p.ClipOffer.MIME == "" || p.ClipOffer.SHA256 == "" {
-			return errors.New("clip offer invalid")
-		}
-		if !ValidClipKind(p.ClipOffer.Kind) || p.ClipOffer.Size < 0 {
-			return errors.New("clip offer kind or size invalid")
-		}
-	case MsgTypeClipPull:
-		if p.ClipPull == nil || p.ClipPull.OfferID == "" {
-			return errors.New("clip pull invalid")
-		}
-	case MsgTypeClipChunk:
-		if p.ClipChunk == nil || p.ClipChunk.OfferID == "" {
-			return errors.New("clip chunk invalid")
-		}
-		if p.ClipChunk.TotalSize < 0 {
-			return errors.New("clip chunk size invalid")
-		}
-	case MsgTypeClipPullErr:
-		if p.ClipPullErr == nil || p.ClipPullErr.OfferID == "" || p.ClipPullErr.Reason == "" {
-			return errors.New("clip pull error invalid")
+	case MsgTypePeerInfo:
+		if strings.TrimSpace(p.PeerName) == "" {
+			return errors.New("peer_info missing peer_name")
 		}
 	case MsgTypeHistoryList:
 		if p.HistoryList == nil || p.HistoryList.ReqID == "" {

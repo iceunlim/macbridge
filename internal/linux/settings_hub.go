@@ -65,16 +65,6 @@ func (h *SettingsHub) LANMaxClipBytes() int {
 	return h.current.LANClipLimit()
 }
 
-// MarkTransient 报告大块剪贴板是否应标记为临时内容。还没收到配置时默认标记。
-func (h *SettingsHub) MarkTransient() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if !h.have {
-		return true
-	}
-	return h.current.MarkTransientEnabled()
-}
-
 // MasterAllows 返回 Mac 主端当前允许的四项同步能力。尚未收到 Mac 状态时默认允许。
 func (h *SettingsHub) MasterAllows() (clipboard, sms, calls, focus bool) {
 	h.mu.Lock()

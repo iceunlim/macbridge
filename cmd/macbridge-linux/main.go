@@ -2,15 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +25,7 @@ import (
 )
 
 // version 由构建参数 -ldflags "-X main.version=..." 注入。
-var version = "0.5.1"
+var version = "0.6.0"
 
 func defaultConfigDir() string {
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
@@ -46,20 +49,79 @@ var clientConfigMu sync.Mutex
 func updateClientConfig(path string, edit func(*linux.ClientConfig)) error {
 	clientConfigMu.Lock()
 	defer clientConfigMu.Unlock()
+	cfg := linux.ClientConfig{PairID: "default"}
 	raw, err := os.ReadFile(path)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else if err := json.Unmarshal(raw, &cfg); err != nil {
 		return err
 	}
-	var cfg linux.ClientConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return err
+	if strings.TrimSpace(cfg.PairID) == "" {
+		cfg.PairID = "default"
 	}
 	edit(&cfg)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
 	encoded, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(encoded, '\n'), 0o600)
+	return writeFileAtomic(path, append(encoded, '\n'), 0o600)
+}
+
+func loadRunConfig(path string) (linux.ClientConfig, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return linux.ClientConfig{PairID: "default"}, nil
+		}
+		return linux.ClientConfig{}, err
+	}
+	var cfg linux.ClientConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return linux.ClientConfig{}, err
+	}
+	if strings.TrimSpace(cfg.PairID) == "" {
+		cfg.PairID = "default"
+	}
+	return cfg, nil
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".macbridge-cfg-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 func main() {
@@ -136,26 +198,40 @@ func runPair(cfgDir string, args []string, logger *slog.Logger) {
 			logger.Error("pairing code must come from the Mac", "role", b.PeerRole)
 			os.Exit(1)
 		}
+		enabled := strings.TrimSpace(b.RelayURL) != ""
 		cfg = linux.ClientConfig{
-			RelayURL:   b.RelayURL,
-			PairID:     b.PairID,
-			PeerPubB64: b.PeerPubB64,
+			RelayURL:     b.RelayURL,
+			RelayEnabled: &enabled,
+			PairID:       b.PairID,
+			PeerPubB64:   b.PeerPubB64,
 		}
 	} else {
-		if *relayURL == "" || *peerPub == "" {
+		if strings.TrimSpace(*peerPub) == "" {
 			fmt.Fprintln(os.Stderr, linux.T("linux.cli.need_pair_args"))
 			os.Exit(1)
 		}
+		enabled := strings.TrimSpace(*relayURL) != ""
 		cfg = linux.ClientConfig{
-			RelayURL:   *relayURL,
-			PairID:     *pairID,
-			PeerPubB64: *peerPub,
+			RelayURL:     *relayURL,
+			RelayEnabled: &enabled,
+			PairID:       *pairID,
+			PeerPubB64:   *peerPub,
 		}
 	}
 
 	macPub, err := protocol.ParsePublicKeyBase64(cfg.PeerPubB64)
 	if err != nil {
 		logger.Error("invalid Mac public key", "err", err)
+		os.Exit(1)
+	}
+	linuxBundle, err := protocol.EncodePairBundle(protocol.PairBundle{
+		RelayURL:   cfg.RelayURL,
+		PairID:     cfg.PairID,
+		PeerRole:   protocol.RoleLinux,
+		PeerPubB64: id.PublicBase64(),
+	})
+	if err != nil {
+		logger.Error("invalid pairing bundle", "err", err)
 		os.Exit(1)
 	}
 
@@ -170,12 +246,6 @@ func runPair(cfgDir string, args []string, logger *slog.Logger) {
 	}
 
 	fp := protocol.PairFingerprint(macPub, id.Public)
-	linuxBundle, _ := protocol.EncodePairBundle(protocol.PairBundle{
-		RelayURL:   cfg.RelayURL,
-		PairID:     cfg.PairID,
-		PeerRole:   protocol.RoleLinux,
-		PeerPubB64: id.PublicBase64(),
-	})
 
 	fmt.Println(linux.Tf("linux.cli.paired", configFilePath(cfgDir)))
 	fmt.Println(linux.Tf("linux.cli.fingerprint", fp))
@@ -189,15 +259,22 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 	sockPath := fs.String("socket", linux.DefaultSocketPath(), "path to local GNOME IPC unix socket")
 	_ = fs.Parse(args)
 
-	raw, err := os.ReadFile(*cfgPath)
+	cfg, err := loadRunConfig(*cfgPath)
 	if err != nil {
-		logger.Error("failed to read config (run 'macbridge-linux pair' first)", "path", *cfgPath, "err", err)
+		logger.Error("invalid config json", "path", *cfgPath, "err", err)
 		os.Exit(1)
 	}
-	var cfg linux.ClientConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		logger.Error("invalid config json", "err", err)
-		os.Exit(1)
+	var liveMu sync.Mutex
+	liveCfg := cfg
+	getCfg := func() linux.ClientConfig {
+		liveMu.Lock()
+		defer liveMu.Unlock()
+		return liveCfg
+	}
+	setCfg := func(next linux.ClientConfig) {
+		liveMu.Lock()
+		liveCfg = next
+		liveMu.Unlock()
 	}
 	maxClip := cfg.MaxClipBytes
 	if maxClip <= 0 {
@@ -205,16 +282,34 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 	}
 	var maxClipN atomic.Int64
 	maxClipN.Store(int64(maxClip))
-	var relayMu sync.RWMutex
+	var relayMu sync.Mutex
 	relayURL := cfg.RelayURL
+	lanPeerAddr := strings.TrimSpace(cfg.LANPeerAddr)
+	var relayClient *linux.BridgeClient
+	var relayCancel context.CancelFunc
+	var relayGen atomic.Int64
+	var relayConnected atomic.Bool
+	var relayPeerOnline atomic.Bool
+	var relayEnabled atomic.Bool
+	relayEnabled.Store(cfg.RelaySyncEnabled())
 	getRelayURL := func() string {
-		relayMu.RLock()
-		defer relayMu.RUnlock()
+		relayMu.Lock()
+		defer relayMu.Unlock()
 		return relayURL
 	}
 	setRelayURL := func(u string) {
 		relayMu.Lock()
 		relayURL = u
+		relayMu.Unlock()
+	}
+	getLANPeer := func() string {
+		relayMu.Lock()
+		defer relayMu.Unlock()
+		return lanPeerAddr
+	}
+	setLANPeer := func(addr string) {
+		relayMu.Lock()
+		lanPeerAddr = addr
 		relayMu.Unlock()
 	}
 
@@ -293,15 +388,19 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 	}
 
 	var ipc *linux.IPCServer
-	var client *linux.BridgeClient
 	var lanClient *linux.LANClient
-	var clipSvc *linux.ClipService
+	var browser *linux.MDNSBrowser
 	var focus *linux.FocusSync
-	var transport atomic.Value
 	var handleRemote func(*protocol.Payload, []byte, bool)
 	var sendToMac func(*protocol.Payload, []byte) error
+	var stopRelay func()
+	var startRelay func()
+	var broadcastLAN func()
+	var pairWithMac func(context.Context, string, int)
+	var forgetMac func(string)
+	var applyTrusted func()
+	var pairing atomic.Bool
 	historyBroker := linux.NewHistoryBroker()
-	transport.Store("relay")
 
 	reconcileFocus := func() {
 		if focus == nil {
@@ -317,18 +416,47 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 	}
 
 	broadcastStatus := func() {
-		if ipc != nil {
-			route, _ := transport.Load().(string)
-			if route == "" {
-				route = "relay"
-			}
-			ipc.Broadcast(linux.IPCMessage{
-				Type:       "status",
-				Connected:  lastConnected.Load(),
-				PeerOnline: lastPeerOnline.Load(),
-				Transport:  route,
-			})
+		lanReady := lanClient != nil && lanClient.Ready()
+		relayUp := relayConnected.Load()
+		relayPeer := relayPeerOnline.Load()
+		connected := lanReady || relayUp
+		peerOnline := lanReady || relayPeer
+		route := ""
+		if lanReady {
+			route = "lan"
+		} else if relayPeer {
+			route = "relay"
 		}
+		lastConnected.Store(connected)
+		lastPeerOnline.Store(peerOnline)
+		if ipc == nil {
+			return
+		}
+		ipc.Broadcast(linux.IPCMessage{
+			Type:       "status",
+			Connected:  connected,
+			PeerOnline: peerOnline,
+			Transport:  route,
+		})
+		if broadcastLAN != nil {
+			broadcastLAN()
+		}
+	}
+	broadcastLAN = func() {
+		if ipc == nil {
+			return
+		}
+		current := getCfg()
+		var discovered []linux.DiscoveredPeer
+		if browser != nil {
+			discovered = browser.Snapshots()
+		}
+		ipc.Broadcast(linux.IPCMessage{
+			Type:            "lan_peers",
+			DiscoveredPeers: discovered,
+			TrustedPeers:    current.EffectiveTrustedMacs(),
+			ConnectedIDs:    connectedDeviceIDs(current, lanClient, relayPeerOnline.Load()),
+		})
 	}
 	broadcastConfig := func() {
 		if ipc == nil {
@@ -340,9 +468,13 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 		follow := focusEnabled.Load()
 		auto := autoCopy.Load()
 		autoCheck := autoCheckUpdates.Load()
+		enabled := relayEnabled.Load()
+		addr := getLANPeer()
 		msg := linux.IPCMessage{
 			Type:             "config",
 			RelayURL:         getRelayURL(),
+			RelayEnabled:     &enabled,
+			LANPeerAddr:      &addr,
 			SyncClipboard:    &clip,
 			SyncSMS:          &sms,
 			SyncCalls:        &calls,
@@ -379,12 +511,12 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 		})
 	}
 	requestRulesPut := func(settings protocol.SharedSettings) {
-		if client == nil {
+		if sendToMac == nil || !lastPeerOnline.Load() {
 			reportRules(false, "mac_offline")
 			return
 		}
 		rulesWaiting.Store(true)
-		err := client.SendPayload(&protocol.Payload{
+		err := sendToMac(&protocol.Payload{
 			Type:      protocol.MsgTypeRulesPut,
 			Timestamp: time.Now().Unix(),
 			Settings:  &settings,
@@ -395,10 +527,10 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 		}
 	}
 	requestRulesGet := func() {
-		if client == nil {
+		if sendToMac == nil || !lastPeerOnline.Load() {
 			return
 		}
-		_ = client.SendPayload(&protocol.Payload{
+		_ = sendToMac(&protocol.Payload{
 			Type:      protocol.MsgTypeRulesGet,
 			Timestamp: time.Now().Unix(),
 		}, nil)
@@ -436,37 +568,105 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 		}
 	}
 
-	peerPub, err := protocol.ParsePublicKeyBase64(cfg.PeerPubB64)
-	if err != nil {
-		logger.Error("parse peer public key failed", "err", err)
-		os.Exit(1)
-	}
-	clipSvc = linux.NewClipService("")
-	clipSvc.WarnEarly = func(offerID string, hits []string) {
-		logger.Warn("剪贴板在提供后 500ms 内被读取，可能有剪贴板历史扩展在自动拉取", "offer_id", offerID, "conflicts", hits)
+	var peerPub ed25519.PublicKey
+	if strings.TrimSpace(cfg.PeerPubB64) != "" {
+		peerPub, err = protocol.ParsePublicKeyBase64(cfg.PeerPubB64)
+		if err != nil {
+			logger.Error("parse peer public key failed", "err", err)
+			os.Exit(1)
+		}
 	}
 	lanClient = linux.NewLANClient(cfg.PairID, id, peerPub, logger, func(p *protocol.Payload, body []byte) {
 		if handleRemote != nil {
 			handleRemote(p, body, true)
 		}
-	}, func(route string) {
-		if route == "" {
-			route = "relay"
-		}
-		transport.Store(route)
+	}, func(string) {
 		broadcastStatus()
 	})
 	sendToMac = func(p *protocol.Payload, body []byte) error {
-		clipSvc.SetMaxBytes(linux.ExtractCap(lanClient.Ready(), maxClipN.Load(), int64(settingsHub.LANMaxClipBytes())))
-		if lanClient.Ready() {
+		if lanClient != nil && lanClient.Ready() {
 			return lanClient.SendPayload(p, body)
 		}
-		if client == nil {
+		if !relayEnabled.Load() {
+			return errors.New("relay disabled")
+		}
+		relayMu.Lock()
+		current := relayClient
+		relayMu.Unlock()
+		if current == nil {
 			return errors.New("relay client missing")
 		}
-		return client.SendPayload(p, body)
+		return current.SendPayload(p, body)
+	}
+	var relayLifeMu sync.Mutex
+	stopRelayBody := func() {
+		relayGen.Add(1)
+		relayMu.Lock()
+		cancel := relayCancel
+		relayCancel = nil
+		relayClient = nil
+		relayMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		relayConnected.Store(false)
+		relayPeerOnline.Store(false)
+		lanClient.ReplaceTargets("relay", nil, false)
+		broadcastStatus()
+	}
+	stopRelay = func() {
+		relayLifeMu.Lock()
+		defer relayLifeMu.Unlock()
+		stopRelayBody()
+	}
+	startRelay = func() {
+		relayLifeMu.Lock()
+		defer relayLifeMu.Unlock()
+		stopRelayBody()
+		currentCfg := getCfg()
+		if !relayEnabled.Load() || !validRelayURL(getRelayURL()) || strings.TrimSpace(currentCfg.PeerPubB64) == "" {
+			broadcastStatus()
+			return
+		}
+		gen := relayGen.Add(1)
+		child, cancel := context.WithCancel(ctx)
+		currentCfg.RelayURL = getRelayURL()
+		enabled := true
+		currentCfg.RelayEnabled = &enabled
+		client, err := linux.NewBridgeClient(currentCfg, id, logger, func(p *protocol.Payload, body []byte) {
+			if relayGen.Load() != gen || handleRemote == nil {
+				return
+			}
+			handleRemote(p, body, false)
+		}, func(connected, peerOnline bool) {
+			if relayGen.Load() != gen {
+				return
+			}
+			if !connected {
+				clearSentHash()
+			}
+			relayConnected.Store(connected)
+			relayPeerOnline.Store(peerOnline)
+			broadcastStatus()
+		})
+		if err != nil {
+			cancel()
+			logger.Error("init bridge client failed", "err", err)
+			broadcastStatus()
+			return
+		}
+		relayMu.Lock()
+		relayCancel = cancel
+		relayClient = client
+		relayMu.Unlock()
+		go client.Run(child)
 	}
 	defer lanClient.Close()
+	defer func() {
+		if stopRelay != nil {
+			stopRelay()
+		}
+	}()
 
 	notifier := linux.NewNotifier(logger, func(otp string) {
 		logger.Info("copying OTP to clipboard from notification action")
@@ -578,7 +778,17 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 			if msg.Action == "get_rules" {
 				broadcastConfig()
 				broadcastUpdate()
+				broadcastLAN()
+				if browser != nil {
+					browser.ScanNow()
+				}
 				requestRulesGet()
+			}
+			if msg.Action == "scan_lan" {
+				if browser != nil {
+					browser.ScanNow()
+				}
+				broadcastLAN()
 			}
 			if msg.Action == "check_update" {
 				triggerUpdateCheck(false)
@@ -588,14 +798,53 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 			}
 		case "config_update":
 			changed := false
+			if msg.LANPeerAddr != nil {
+				addr := strings.TrimSpace(*msg.LANPeerAddr)
+				if addr != "" {
+					if _, ok := linux.ParseLANPeerAddr(addr); !ok {
+						addr = getLANPeer()
+					}
+				}
+				if err := updateClientConfig(*cfgPath, func(c *linux.ClientConfig) { c.LANPeerAddr = addr }); err == nil {
+					setLANPeer(addr)
+					if lanClient != nil {
+						var targets []linux.LANTarget
+						if target, ok := linux.ParseLANPeerAddr(addr); ok {
+							targets = []linux.LANTarget{target}
+						}
+						lanClient.ReplaceTargets("manual", targets, !lanClient.Ready())
+					}
+					changed = true
+				}
+			}
 			if msg.RelayURL != "" && validRelayURL(msg.RelayURL) {
 				nextURL := msg.RelayURL
 				if err := updateClientConfig(*cfgPath, func(c *linux.ClientConfig) { c.RelayURL = nextURL }); err == nil {
 					setRelayURL(nextURL)
-					if client != nil {
-						client.UpdateRelayURL(nextURL)
+					changed = true
+				}
+			}
+			if msg.RelayEnabled != nil {
+				enabled := *msg.RelayEnabled
+				if err := updateClientConfig(*cfgPath, func(c *linux.ClientConfig) { c.RelayEnabled = &enabled }); err == nil {
+					relayEnabled.Store(enabled)
+					if enabled {
+						if startRelay != nil {
+							startRelay()
+						}
+					} else if stopRelay != nil {
+						stopRelay()
 					}
 					changed = true
+				}
+			} else if msg.RelayURL != "" && validRelayURL(msg.RelayURL) && relayEnabled.Load() {
+				relayMu.Lock()
+				current := relayClient
+				relayMu.Unlock()
+				if current != nil {
+					current.UpdateRelayURL(getRelayURL())
+				} else if startRelay != nil {
+					startRelay()
 				}
 			}
 			if msg.SyncClipboard != nil {
@@ -641,18 +890,10 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 			if changed {
 				broadcastConfig()
 			}
-		case "pull_offer":
-			offerID := msg.OfferID
-			mime := msg.MIME
-			go func() {
-				if clipSvc == nil || sendToMac == nil {
-					return
-				}
-				ready := clipSvc.Fulfill(offerID, mime, sendToMac)
-				if ipc != nil {
-					ipc.Broadcast(ready)
-				}
-			}()
+		case "pair_lan":
+			go pairWithMac(ctx, msg.Host, msg.Port)
+		case "unpair_mac":
+			forgetMac(msg.DeviceID)
 		case "clip_changed":
 			if !effectiveClip() || sendToMac == nil || !lastPeerOnline.Load() {
 				if msg.FilePath != "" {
@@ -676,7 +917,14 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 			if guard.ShouldIgnoreLocalChange(clip.SHA256) || alreadySent(clip.SHA256) {
 				return
 			}
-			err = clipSvc.Publish(id.DeviceID(), clip, body, onLAN, maxClipN.Load(), int64(settingsHub.LANMaxClipBytes()), settingsHub.MarkTransient(), sendToMac)
+			if linux.ClipTransferMode(int64(len(body)), onLAN, maxClipN.Load(), int64(settingsHub.LANMaxClipBytes())) != "eager" {
+				return
+			}
+			err = sendToMac(&protocol.Payload{
+				Type:      protocol.MsgTypeClipboard,
+				Timestamp: time.Now().Unix(),
+				Clipboard: clip,
+			}, body)
 			if err != nil {
 				logger.Debug("clipboard not sent (peer offline or session pending)", "err", err)
 			} else {
@@ -768,15 +1016,48 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 			if p.Settings == nil {
 				return
 			}
+			// 端到端会话建立后会收到 Mac 的 rules_state：借此双向同步真实主机名，补齐老配对记录的显示名。
+			if name := strings.TrimSpace(p.PeerName); name != "" {
+				activeID := ""
+				if viaLAN && lanClient != nil {
+					activeID = lanClient.ActiveDeviceID()
+				}
+				if activeID == "" {
+					peers := getCfg().EffectiveTrustedMacs()
+					if len(peers) > 0 {
+						activeID = peers[0].DeviceID
+					}
+				}
+				if activeID != "" {
+					updatedName := false
+					if err := updateClientConfig(*cfgPath, func(c *linux.ClientConfig) {
+						peers := c.EffectiveTrustedMacs()
+						for i := range peers {
+							if peers[i].DeviceID == activeID && peers[i].Name != name {
+								peers[i].Name = name
+								c.TrustedMacs = peers
+								updatedName = true
+								break
+							}
+						}
+					}); err == nil && updatedName {
+						if latest, err := loadRunConfig(*cfgPath); err == nil {
+							setCfg(latest)
+						}
+						broadcastLAN()
+					}
+				}
+			}
+			if sendToMac != nil {
+				_ = sendToMac(&protocol.Payload{
+					Type:      protocol.MsgTypePeerInfo,
+					Timestamp: time.Now().Unix(),
+					PeerName:  linuxHostName(),
+				}, nil)
+			}
 			updated := settingsHub.ApplyMaster(*p.Settings)
 			if updated.MaxClipBytes > 0 {
 				maxClipN.Store(int64(updated.MaxClipBytes))
-			}
-			if clipSvc != nil {
-				clipSvc.SetMaxBytes(linux.ExtractCap(lanClient != nil && lanClient.Ready(), maxClipN.Load(), int64(updated.LANClipLimit())))
-			}
-			if lanClient != nil && !updated.LANDirectEnabledValue() {
-				lanClient.SetRoute(false, protocol.LANEndpoints{})
 			}
 			reconcileFocus()
 			broadcastConfig()
@@ -786,38 +1067,10 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 			logger.Info("applied rules from Mac", "patterns", len(updated.OTPPatterns))
 			return
 		case protocol.MsgTypeLANEndpoints:
-			if p.LAN == nil || lanClient == nil {
+			if p.LAN == nil || lanClient == nil || !relayEnabled.Load() {
 				return
 			}
-			lanClient.SetRoute(settingsHub.LANDirectEnabled(), *p.LAN)
-			return
-		case protocol.MsgTypeClipOffer:
-			if !effectiveClip() || p.ClipOffer == nil || p.ClipOffer.OriginDeviceID == id.DeviceID() || clipSvc == nil {
-				return
-			}
-			clearSentHash()
-			view := clipSvc.TakeOffer(*p.ClipOffer)
-			if ipc != nil {
-				ipc.Broadcast(linux.IPCMessage{Type: "set_clip_offer", Offer: &view})
-			}
-			logger.Info("received clipboard offer", "id", p.ClipOffer.OfferID, "bytes", p.ClipOffer.Size)
-			return
-		case protocol.MsgTypeClipPull:
-			if p.ClipPull == nil || clipSvc == nil || sendToMac == nil {
-				return
-			}
-			offerID := p.ClipPull.OfferID
-			go clipSvc.Serve(offerID, sendToMac)
-			return
-		case protocol.MsgTypeClipChunk:
-			if clipSvc != nil {
-				clipSvc.AcceptChunk(p.ClipChunk, body)
-			}
-			return
-		case protocol.MsgTypeClipPullErr:
-			if clipSvc != nil {
-				clipSvc.AcceptPullErr(p.ClipPullErr)
-			}
+			lanClient.ReplaceTargets("relay", linux.TargetsFromEndpoints(*p.LAN), !lanClient.Ready())
 			return
 		case protocol.MsgTypeClipboard:
 			origin := ""
@@ -829,10 +1082,7 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 				return
 			}
 			clearSentHash()
-			capBytes := maxClipN.Load()
-			if viaLAN {
-				capBytes = int64(settingsHub.LANMaxClipBytes())
-			}
+			capBytes := linux.ExtractCap(viaLAN, maxClipN.Load(), int64(settingsHub.LANMaxClipBytes()))
 			out, err := linux.PresentIncomingClipboard(p.Clipboard, body, capBytes, settingsHub.ClipKinds())
 			if errors.Is(err, linux.ErrClipboardSkipped) {
 				return
@@ -865,32 +1115,219 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 			}
 		}
 	}
-	client, err = linux.NewBridgeClient(cfg, id, logger, func(p *protocol.Payload, body []byte) {
-		if handleRemote != nil {
-			handleRemote(p, body, false)
+	applyTrusted = func() {
+		current := getCfg()
+		peers := current.EffectiveTrustedMacs()
+		if browser != nil {
+			browser.SetTrusted(peers)
 		}
-	}, func(connected, peerOnline bool) {
-		if !connected {
-			clearSentHash()
+		if lanClient == nil {
+			return
 		}
-		lastConnected.Store(connected)
-		lastPeerOnline.Store(peerOnline)
-		broadcastStatus()
-	})
-	if err != nil {
-		logger.Error("init bridge client failed", "err", err)
-		os.Exit(1)
+		var dials []linux.LANDial
+		for _, peer := range peers {
+			target, ok := linux.ParseLANPeerAddr(peer.ManualAddr)
+			if !ok {
+				continue
+			}
+			dials = append(dials, dialsForPeer(peer, []linux.LANTarget{target})...)
+		}
+		if target, ok := linux.ParseLANPeerAddr(current.LANPeerAddr); ok && len(peers) > 0 {
+			dials = append(dials, dialsForPeer(peers[0], []linux.LANTarget{target})...)
+		}
+		lanClient.ReplaceDials("manual", dials, !lanClient.Ready())
 	}
-
+	pairWithMac = func(pairCtx context.Context, host string, port int) {
+		host = strings.TrimSpace(host)
+		if ipc == nil {
+			return
+		}
+		if host == "" || port <= 0 || port > 65535 {
+			ipc.Broadcast(linux.IPCMessage{Type: "pair_status", PairState: "failed", Error: "invalid address"})
+			return
+		}
+		if !pairing.CompareAndSwap(false, true) {
+			ipc.Broadcast(linux.IPCMessage{Type: "pair_status", PairState: "failed", Error: "pairing in progress"})
+			return
+		}
+		defer pairing.Store(false)
+		pairCtx, cancel := context.WithTimeout(pairCtx, 80*time.Second)
+		defer cancel()
+		peer, err := linux.PairOverLAN(pairCtx, host, port, id, linuxHostName(), func(code, macName string) {
+			ipc.Broadcast(linux.IPCMessage{
+				Type:      "pair_status",
+				PairState: "pending",
+				PairCode:  code,
+				PeerName:  macName,
+			})
+		})
+		if err != nil {
+			state := "failed"
+			if errors.Is(err, linux.ErrPairRejected) {
+				state = "rejected"
+			}
+			ipc.Broadcast(linux.IPCMessage{Type: "pair_status", PairState: state, Error: err.Error()})
+			return
+		}
+		peer.ManualAddr = net.JoinHostPort(host, strconv.Itoa(port))
+		if err := updateClientConfig(*cfgPath, func(c *linux.ClientConfig) {
+			c.UpsertTrustedMac(peer)
+		}); err != nil {
+			ipc.Broadcast(linux.IPCMessage{Type: "pair_status", PairState: "failed", Error: err.Error()})
+			return
+		}
+		updated, err := loadRunConfig(*cfgPath)
+		if err != nil {
+			ipc.Broadcast(linux.IPCMessage{Type: "pair_status", PairState: "failed", Error: err.Error()})
+			return
+		}
+		setCfg(updated)
+		if strings.TrimSpace(cfg.PeerPubB64) == "" {
+			if pub, err := protocol.ParsePublicKeyBase64(updated.PeerPubB64); err == nil {
+				lanClient.SetPeer(updated.PairID, pub)
+			}
+		}
+		applyTrusted()
+		lanClient.ReplaceDials("mdns:"+peer.DeviceID, dialsForPeer(peer, []linux.LANTarget{{
+			Host: host,
+			Port: uint16(port),
+		}}), !lanClient.Ready())
+		broadcastLAN()
+		ipc.Broadcast(linux.IPCMessage{Type: "pair_status", PairState: "paired", PeerName: peer.Name})
+	}
+	forgetMac = func(deviceID string) {
+		deviceID = strings.TrimSpace(deviceID)
+		if deviceID == "" {
+			return
+		}
+		before := getCfg()
+		if err := updateClientConfig(*cfgPath, func(c *linux.ClientConfig) {
+			c.RemoveTrustedMac(deviceID)
+		}); err != nil {
+			logger.Warn("unpair mac failed", "err", err)
+			return
+		}
+		updated, err := loadRunConfig(*cfgPath)
+		if err != nil {
+			logger.Warn("reload config after unpair failed", "err", err)
+			return
+		}
+		setCfg(updated)
+		if lanClient != nil {
+			lanClient.DropIfDevice(deviceID)
+			lanClient.ReplaceDials("mdns:"+deviceID, nil, false)
+		}
+		primaryChanged := strings.TrimSpace(before.PeerPubB64) != strings.TrimSpace(updated.PeerPubB64) || before.PairID != updated.PairID
+		if primaryChanged {
+			if strings.TrimSpace(updated.PeerPubB64) == "" {
+				if stopRelay != nil {
+					stopRelay()
+				}
+			} else if pub, err := protocol.ParsePublicKeyBase64(updated.PeerPubB64); err == nil {
+				lanClient.SetPeer(updated.PairID, pub)
+				if relayEnabled.Load() && startRelay != nil {
+					startRelay()
+				}
+			}
+		}
+		applyTrusted()
+		broadcastLAN()
+	}
+	browser = linux.NewMDNSBrowser()
+	browser.OnChange = func([]linux.DiscoveredPeer) {
+		broadcastLAN()
+	}
+	browser.OnTrustedFound = func(peer linux.TrustedPeer, targets []linux.LANTarget) {
+		if lanClient == nil {
+			return
+		}
+		lanClient.ReplaceDials("mdns:"+peer.DeviceID, dialsForPeer(peer, targets), false)
+	}
+	applyTrusted()
 	go func() {
-		if err := ipc.Run(ctx); err != nil {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if lanClient != nil && !lanClient.Ready() {
+					lanClient.Reprobe()
+				}
+			}
+		}
+	}()
+	go browser.Run(ctx)
+	browser.ScanNow()
+	go func() {
+		if err := ipc.Run(ctx); err != nil && ctx.Err() == nil {
 			logger.Error("IPC server stopped with error", "err", err)
 		}
 	}()
+	if startRelay != nil {
+		startRelay()
+	}
 
-	logger.Info("macbridge-linux daemon started", "device_id", id.DeviceID(), "relay", cfg.RelayURL)
-	client.Run(ctx)
+	logger.Info("macbridge-linux daemon started", "device_id", id.DeviceID(), "relay_enabled", relayEnabled.Load(), "relay", getRelayURL())
+	<-ctx.Done()
 	logger.Info("macbridge-linux daemon stopped")
+}
+
+func connectedDeviceIDs(cfg linux.ClientConfig, lan *linux.LANClient, relayUp bool) []string {
+	var ids []string
+	if lan != nil && lan.Ready() {
+		if id := lan.ActiveDeviceID(); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if relayUp {
+		pub, err := protocol.ParsePublicKeyBase64(cfg.PeerPubB64)
+		if err == nil {
+			id := protocol.DeviceIDFromPublicKey(pub)
+			seen := false
+			for _, existing := range ids {
+				if existing == id {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
+func dialsForPeer(peer linux.TrustedPeer, targets []linux.LANTarget) []linux.LANDial {
+	pub, err := protocol.ParsePublicKeyBase64(peer.PubB64)
+	if err != nil {
+		return nil
+	}
+	pairID := strings.TrimSpace(peer.PairID)
+	if pairID == "" {
+		pairID = "default"
+	}
+	dials := make([]linux.LANDial, 0, len(targets))
+	for _, target := range targets {
+		dials = append(dials, linux.LANDial{
+			Host:     target.Host,
+			Port:     target.Port,
+			PairID:   pairID,
+			PeerPub:  pub,
+			DeviceID: peer.DeviceID,
+		})
+	}
+	return dials
+}
+
+func linuxHostName() string {
+	name, err := os.Hostname()
+	if err != nil || strings.TrimSpace(name) == "" {
+		return "Linux"
+	}
+	return name
 }
 
 func runUpdate(args []string, logger *slog.Logger) {

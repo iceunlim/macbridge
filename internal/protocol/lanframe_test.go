@@ -53,37 +53,26 @@ func TestLANFrameRejectsEmptyAndOverCap(t *testing.T) {
 	}
 }
 
-func TestClipChunkBodySurvivesInnerFrame(t *testing.T) {
-	chunk := bytes.Repeat([]byte{0xab}, 1000)
-	payload := &Payload{
-		Type: MsgTypeClipChunk,
-		ClipChunk: &ClipChunk{
-			OfferID:   "off-1",
-			Seq:       0,
-			TotalSize: int64(len(chunk)),
-			EOF:       true,
-		},
-	}
-	raw, err := EncodeInner(payload, chunk)
+func TestOnlyClipboardCarriesBinaryBody(t *testing.T) {
+	body := bytes.Repeat([]byte{0xab}, 32)
+	payload := &Payload{Type: MsgTypeRulesGet, Timestamp: 1}
+	raw, err := EncodeInner(payload, body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	decoded, body, err := DecodeInner(raw)
+	decoded, got, err := DecodeInner(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decoded.ClipChunk == nil || decoded.ClipChunk.OfferID != "off-1" || !decoded.ClipChunk.EOF {
-		t.Fatalf("chunk meta = %+v", decoded.ClipChunk)
-	}
-	if !bytes.Equal(body, chunk) {
-		t.Fatal("clip_chunk body was dropped")
+	if decoded.Type != MsgTypeRulesGet || len(got) != 0 {
+		t.Fatalf("non-clipboard body leaked: type=%s bytes=%d", decoded.Type, len(got))
 	}
 }
 
 func TestLANSettingsDefaultWhenOmitted(t *testing.T) {
 	var settings SharedSettings
-	if !settings.LANDirectEnabledValue() || !settings.MarkTransientEnabled() {
-		t.Fatal("omitted lan toggles must default on")
+	if !settings.LANDirectEnabledValue() {
+		t.Fatal("omitted lan direct must default on")
 	}
 	if settings.LANClipLimit() != DefaultLANMaxClipBytes {
 		t.Fatalf("lan limit = %d", settings.LANClipLimit())

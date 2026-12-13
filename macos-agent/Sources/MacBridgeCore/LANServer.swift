@@ -3,11 +3,52 @@ import Darwin
 import Foundation
 import Network
 
+/// 把主机名收成不超过 48 字节的 UTF-8，避免切断多字节字符。空名字用 Mac。
+public func LANAdvertisedName(from raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let base = trimmed.isEmpty ? "Mac" : trimmed
+    var data = Data(base.utf8)
+    if data.count <= 48 {
+        return base
+    }
+    data = data.prefix(48)
+    while !data.isEmpty {
+        if let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        data.removeLast()
+    }
+    return "Mac"
+}
+
+/// Bonjour TXT 里的 name。取本机本地化主机名，超长时截断。
+public func currentLANAdvertisedName() -> String {
+    LANAdvertisedName(from: Host.current().localizedName ?? "Mac")
+}
+
+/// Linux 发来的配对请求。fingerprint 是双方各自算出的 6 位安全码。
+public struct LANPairRequest: Sendable, Equatable {
+    public var deviceID: String
+    public var pairID: String
+    public var peerPub: String
+    public var peerName: String
+    public var fingerprint: String
+
+    public init(deviceID: String, pairID: String, peerPub: String, peerName: String, fingerprint: String) {
+        self.deviceID = deviceID
+        self.pairID = pairID
+        self.peerPub = peerPub
+        self.peerName = peerName
+        self.fingerprint = fingerprint
+    }
+}
+
 /// Mac 上的局域网 TCP 服务。控制帧是 JSON Envelope，业务帧是现有的二进制加密帧，外面再加 4 字节长度。
 public final class LANServer: @unchecked Sendable {
     private let pairID: String
     private let identity: IdentityKeyPair
-    private let linuxKeys: [String: Curve25519.Signing.PublicKey]
+    private let fixedPort: UInt16
+    private var linuxKeys: [String: Curve25519.Signing.PublicKey]
     private let onPayload: @Sendable (Payload, Data, String) -> Void
     private let queue = DispatchQueue(label: "macbridge.lan")
     private let lock = NSLock()
@@ -18,22 +59,63 @@ public final class LANServer: @unchecked Sendable {
     private var lastEndpoints: LANEndpoints?
     private var endpointsHandler: (@Sendable (LANEndpoints) -> Void)?
     private var sessionsHandler: (@Sendable (Set<String>) -> Void)?
+    private var sessionReadyHandler: (@Sendable (String) -> Void)?
+    private var pairHandler: (@Sendable (LANPairRequest, @escaping @Sendable (Bool) -> Void) -> Void)?
+    /// 用户没点允许或拒绝时，超过这段时间按拒绝处理。
+    public var pairTimeout: TimeInterval = 60
 
     public init(
         pairID: String,
         identity: IdentityKeyPair,
         pinnedLinuxKeys: [String],
+        fixedPort: UInt16 = 0,
         onPayload: @escaping @Sendable (Payload, Data, String) -> Void
     ) throws {
         self.pairID = pairID
         self.identity = identity
+        self.fixedPort = fixedPort
         self.onPayload = onPayload
+        self.linuxKeys = try Self.parsePinnedKeys(pinnedLinuxKeys)
+    }
+
+    /// 替换已配对 Linux 的公钥。其它仍在白名单里的会话保持连接，被移除的会话拆掉。
+    public func updatePinnedKeys(_ pinnedLinuxKeys: [String]) throws {
+        let keys = try Self.parsePinnedKeys(pinnedLinuxKeys)
+        lock.lock()
+        linuxKeys = keys
+        var stale: [LANLink] = []
+        for (deviceID, linkID) in byDevice {
+            if keys[deviceID] == nil, let link = links[linkID] {
+                stale.append(link)
+            }
+        }
+        lock.unlock()
+        for link in stale {
+            drop(link)
+        }
+    }
+
+    public func setPairRequestHandler(_ handler: @escaping @Sendable (LANPairRequest, @escaping @Sendable (Bool) -> Void) -> Void) {
+        lock.lock()
+        pairHandler = handler
+        lock.unlock()
+    }
+
+    private static func parsePinnedKeys(_ pinnedLinuxKeys: [String]) throws -> [String: Curve25519.Signing.PublicKey] {
         var keys: [String: Curve25519.Signing.PublicKey] = [:]
         for raw in pinnedLinuxKeys {
-            let pub = try IdentityKeyPair.parsePublicKey(base64: raw)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            let pub = try IdentityKeyPair.parsePublicKey(base64: trimmed)
             keys[IdentityKeyPair.deviceID(fromPublicKey: pub.rawRepresentation)] = pub
         }
-        self.linuxKeys = keys
+        return keys
+    }
+
+    private func pinnedKeySnapshot() -> [String: Curve25519.Signing.PublicKey] {
+        lock.lock()
+        defer { lock.unlock() }
+        return linuxKeys
     }
 
     public func setEndpointsHandler(_ handler: @escaping @Sendable (LANEndpoints) -> Void) {
@@ -48,6 +130,19 @@ public final class LANServer: @unchecked Sendable {
         lock.unlock()
     }
 
+    public func setSessionReadyHandler(_ handler: @escaping @Sendable (String) -> Void) {
+        lock.lock()
+        sessionReadyHandler = handler
+        lock.unlock()
+    }
+
+    /// 当前监听端口。还没进入 ready 时返回 0。
+    public func listeningPort() -> UInt16 {
+        lock.lock()
+        defer { lock.unlock() }
+        return listener?.port?.rawValue ?? 0
+    }
+
     public func start() throws {
         lock.lock()
         if listener != nil {
@@ -56,13 +151,31 @@ public final class LANServer: @unchecked Sendable {
         }
         lock.unlock()
 
-        let listener = try NWListener(using: .tcp, on: .any)
+        let port: NWEndpoint.Port = fixedPort > 0 ? NWEndpoint.Port(rawValue: fixedPort)! : .any
+        let listener = try NWListener(using: .tcp, on: port)
+        listener.service = NWListener.Service(
+            name: "macbridge-\(identity.deviceID.prefix(8))",
+            type: "_macbridge._tcp",
+            txtRecord: NWTXTRecord([
+                "id": identity.deviceID,
+                "pair": pairID,
+                "name": currentLANAdvertisedName()
+            ])
+        )
         listener.newConnectionHandler = { [weak self] connection in
             self?.accept(connection)
         }
         listener.stateUpdateHandler = { [weak self] state in
-            if case .ready = state {
+            switch state {
+            case .ready:
+                self?.log("lan listener ready on port \(listener.port?.rawValue ?? 0)")
                 self?.publishEndpoints()
+            case .waiting(let err):
+                self?.log("lan listener waiting: \(err)")
+            case .failed(let err):
+                self?.log("lan listener failed: \(err)")
+            default:
+                break
             }
         }
         let monitor = NWPathMonitor()
@@ -201,6 +314,8 @@ public final class LANServer: @unchecked Sendable {
             switch env.op {
             case ProtocolConst.opAuthResponse where link.phase == .waitAuth:
                 handleAuth(env, link: link)
+            case ProtocolConst.opPairRequest where link.phase == .waitAuth:
+                handlePairRequest(env, link: link)
             case ProtocolConst.opE2EEHelloAck where link.phase == .waitAck:
                 handleAck(env, link: link)
             case ProtocolConst.opLANPing where link.phase == .open:
@@ -222,9 +337,95 @@ public final class LANServer: @unchecked Sendable {
         }
     }
 
+    private func handlePairRequest(_ env: Envelope, link: LANLink) {
+        let now = Int64(Date().timeIntervalSince1970)
+        guard let pubB64 = env.peer_pub,
+              let pub = try? IdentityKeyPair.parsePublicKey(base64: pubB64),
+              let deviceID = env.device_id, !deviceID.isEmpty,
+              deviceID == IdentityKeyPair.deviceID(fromPublicKey: pub.rawRepresentation),
+              let ts = env.ts, abs(now - ts) <= 60,
+              let sig = env.sig else {
+            drop(link)
+            return
+        }
+        do {
+            try IdentityKeyPair.verifyPairRequest(pub: pub, nonce: link.nonce, sigBase64: sig)
+        } catch {
+            drop(link)
+            return
+        }
+        let linuxID = deviceID
+        let fingerprint = IdentityKeyPair.pairFingerprint(
+            pubA: identity.publicKey.rawRepresentation,
+            pubB: pub.rawRepresentation
+        )
+        guard let pendingSig = try? identity.signPairPending(nonce: link.nonce, linuxDeviceID: linuxID) else {
+            drop(link)
+            return
+        }
+        let token = UUID()
+        link.pairToken = token
+        link.phase = .waitPair
+        link.deviceID = linuxID
+        sendJSON(Envelope(
+            op: ProtocolConst.opPairPending,
+            pair_id: pairID,
+            device_id: identity.deviceID,
+            ts: now,
+            sig: pendingSig,
+            peer_pub: identity.publicBase64,
+            peer_name: currentLANAdvertisedName()
+        ), on: link)
+        let request = LANPairRequest(
+            deviceID: linuxID,
+            pairID: env.pair_id ?? "",
+            peerPub: pubB64,
+            peerName: env.peer_name ?? "",
+            fingerprint: fingerprint
+        )
+        lock.lock()
+        let handler = pairHandler
+        let timeout = pairTimeout
+        lock.unlock()
+        queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.finishPair(link, token: token, approved: false)
+        }
+        let respond: @Sendable (Bool) -> Void = { [weak self] approved in
+            guard let server = self else { return }
+            server.queue.async {
+                server.finishPair(link, token: token, approved: approved)
+            }
+        }
+        if let handler {
+            handler(request, respond)
+        } else {
+            respond(false)
+        }
+    }
+
+    private func finishPair(_ link: LANLink, token: UUID, approved: Bool) {
+        lock.lock()
+        guard links[link.id] != nil, link.pairToken == token, link.phase == .waitPair else {
+            lock.unlock()
+            return
+        }
+        link.pairToken = nil
+        link.phase = .idle
+        lock.unlock()
+        sendJSON(Envelope(
+            op: ProtocolConst.opPairResponse,
+            pair_id: pairID,
+            device_id: identity.deviceID,
+            error_msg: approved ? nil : "rejected",
+            peer_pub: identity.publicBase64,
+            peer_name: currentLANAdvertisedName(),
+            approved: approved
+        ), on: link)
+    }
+
     private func handleAuth(_ env: Envelope, link: LANLink) {
         let now = Int64(Date().timeIntervalSince1970)
-        guard let deviceID = LANAuth.deviceID(from: env, pairID: pairID, keys: linuxKeys, now: now, nonce: link.nonce) else {
+        guard let deviceID = LANAuth.deviceID(from: env, pairID: pairID, keys: pinnedKeySnapshot(), now: now, nonce: link.nonce) else {
             drop(link)
             return
         }
@@ -257,7 +458,7 @@ public final class LANServer: @unchecked Sendable {
               let peerEK = Data(base64Encoded: peerEKB64),
               let sig = env.sig,
               let ek = link.ek,
-              let peerKey = linuxKeys[link.deviceID] else {
+              let peerKey = pinnedKeySnapshot()[link.deviceID] else {
             drop(link)
             return
         }
@@ -302,6 +503,11 @@ public final class LANServer: @unchecked Sendable {
             drop(old)
         }
         notifySessions()
+        lock.lock()
+        let ready = sessionReadyHandler
+        let deviceID = link.deviceID
+        lock.unlock()
+        ready?(deviceID)
     }
 
     private func publishEndpoints() {
@@ -375,6 +581,7 @@ public final class LANServer: @unchecked Sendable {
 private enum LANPhase {
     case idle
     case waitAuth
+    case waitPair
     case waitAck
     case open
 }
@@ -389,6 +596,7 @@ private final class LANLink: @unchecked Sendable {
     var ek: Curve25519.KeyAgreement.PrivateKey?
     var cipher: SessionCipher?
     var deviceID = ""
+    var pairToken: UUID?
 
     init(connection: NWConnection) {
         self.connection = connection

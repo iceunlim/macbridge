@@ -81,21 +81,17 @@ import Testing
     #expect(settings.clip_files == false)
     #expect(settings.clip_text && settings.clip_image && settings.clip_rtf)
     #expect(decoded.lan_direct_enabled)
-    #expect(decoded.mark_transient)
+    #expect(decoded.relay_enabled)
+    #expect(decoded.lan_port == 0)
     #expect(decoded.lan_max_clip_bytes == ProtocolConst.defaultLANMaxClipBytes)
-    #expect(settings.lan_direct_enabled && settings.mark_transient)
+    #expect(settings.lan_direct_enabled)
     #expect(settings.lan_max_clip_bytes == ProtocolConst.defaultLANMaxClipBytes)
 }
 
-@Test func clipChunkBodyRoundTripsInsideInnerFrame() throws {
-    let chunk = Data(repeating: 0xab, count: 1000)
-    let payload = Payload(
-        type: ProtocolConst.msgTypeClipChunk,
-        clip_chunk: ClipChunk(offer_id: "off-1", seq: 0, total_size: Int64(chunk.count), eof: true)
-    )
-    let raw = try BinaryInner.encode(payload: payload, body: chunk)
-    let (decoded, body) = try BinaryInner.decode(raw)
-    #expect(body == chunk)
-    #expect(decoded.clip_chunk?.offer_id == "off-1")
-    #expect(decoded.clip_chunk?.eof == true)
+@Test func nonClipboardPayloadDropsBinaryBody() throws {
+    let body = Data(repeating: 0xab, count: 32)
+    let raw = try BinaryInner.encode(payload: Payload(type: ProtocolConst.msgTypeRulesGet), body: body)
+    let (decoded, got) = try BinaryInner.decode(raw)
+    #expect(decoded.type == ProtocolConst.msgTypeRulesGet)
+    #expect(got.isEmpty)
 }

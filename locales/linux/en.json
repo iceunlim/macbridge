@@ -13,7 +13,7 @@
   "linux.cli.usage": "Usage: macbridge-linux <command> [options]\n\nCommands:\n  init         Generate or display this Linux device's Ed25519 identity key\n  pair         Pair with a Mac using a pairing code or explicit flags\n  run          Start the background daemon (WSS E2EE + D-Bus + GNOME IPC)\n  update       Check and install updates for the daemon and GNOME extension (--check only checks)\n  version      Print the current version\n  test-notify  Send a native GNOME test notification with an action button",
   "linux.cli.init_created": "Generated a new Fedora Ed25519 identity key (private key stored securely).",
   "linux.cli.init_loaded": "Loaded the existing Fedora Ed25519 identity key.",
-  "linux.cli.need_pair_args": "Provide --code, or both --relay and --peer-pub.",
+  "linux.cli.need_pair_args": "Provide --code, or --peer-pub. Omit --relay to pair for LAN only.",
   "linux.cli.paired": "Pairing config written: {{.Arg0}}",
   "linux.cli.fingerprint": "Pairing fingerprint: {{.Arg0}}",
   "linux.cli.public_key": "Fedora public key (for Relay and Mac): {{.Arg0}}",

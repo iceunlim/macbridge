@@ -28,7 +28,7 @@ public enum ClipboardFiles {
         var names: [String] = []
         var seen = Set<String>()
         var total = 0
-        let bounded = maxBytes >= 0
+        let limit = maxBytes > 0 ? maxBytes : ProtocolConst.maxClipboardBytes
         for url in urls {
             let src = try resolvedTopLevel(url)
             let base = url.lastPathComponent
@@ -40,12 +40,13 @@ public enum ClipboardFiles {
                 throw ClipboardFileError.unsafePath
             }
             if isDir.boolValue {
-                let collected = try collectDirectory(src, name: base, budget: bounded ? maxBytes - total : ProtocolConst.noClipLimit)
+                if limit - total < 0 { throw ClipboardFileError.tooLarge }
+                let collected = try collectDirectory(src, name: base, budget: limit - total)
                 total += collected.reduce(0) { $0 + $1.data.count }
                 items.append(contentsOf: collected)
             } else {
                 let data = try Data(contentsOf: src)
-                if bounded, data.count > maxBytes - total { throw ClipboardFileError.tooLarge }
+                if data.count > limit - total { throw ClipboardFileError.tooLarge }
                 total += data.count
                 items.append(Item(name: base, dir: false, data: data))
             }
@@ -77,11 +78,11 @@ public enum ClipboardFiles {
     public static func unpack(tar: Data, to dest: URL, maxBytes: Int) throws -> (topLevel: [URL], sha256: String) {
         try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
         let items = try readTar(tar, maxBytes: maxBytes)
+        let limit = maxBytes > 0 ? maxBytes : ProtocolConst.maxClipboardBytes
         var total = 0
-        let bounded = maxBytes >= 0
         for item in items where !item.dir {
             total += item.data.count
-            if bounded, total > maxBytes { throw ClipboardFileError.tooLarge }
+            if total > limit { throw ClipboardFileError.tooLarge }
         }
         for item in items {
             let url = try urlForRelative(item.name, under: dest)

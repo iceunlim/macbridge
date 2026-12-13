@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:macbridge}/macos-agent",
+            "name": "Debug MacBridgeAgent (macos-agent)",
+            "target": "MacBridgeAgent",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug MacBridgeAgent (macos-agent)"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:macbridge}/macos-agent",
+            "name": "Release MacBridgeAgent (macos-agent)",
+            "target": "MacBridgeAgent",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release MacBridgeAgent (macos-agent)"
+        }
+    ]
+}

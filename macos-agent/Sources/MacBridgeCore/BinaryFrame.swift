@@ -152,12 +152,12 @@ public enum BinaryInner {
         return m == "application/json" || m == ProtocolConst.mimeClipboardFiles
     }
 
-    /// clipboard_sync 和 clip_chunk 的原文都放在 body。其它类型忽略 body。
+    /// 只有 clipboard_sync 的原文放在 body。其它类型忽略 body。
     /// 剪贴板带 body 时去掉 JSON 里的 text 和 data_b64，避免和正文重复。
     public static func encode(payload: Payload, body: Data) throws -> Data {
         var meta = payload
         var content = body
-        let carriesBody = payload.type == ProtocolConst.msgTypeClipboard || payload.type == ProtocolConst.msgTypeClipChunk
+        let carriesBody = payload.type == ProtocolConst.msgTypeClipboard
         if !carriesBody {
             content = Data()
         } else if payload.type == ProtocolConst.msgTypeClipboard, payload.clipboard != nil, !body.isEmpty {

@@ -13,7 +13,7 @@
   "linux.cli.usage": "用法: macbridge-linux <command> [options]\n\n命令:\n  init         生成或显示本机 Linux 的 Ed25519 身份密钥\n  pair         使用配对串或显式参数与 Mac 配对\n  run          启动后台守护进程（WSS 端到端加密 + D-Bus + GNOME IPC）\n  update       检查并更新守护进程与 GNOME 扩展（加 --check 仅检查）\n  version      显示当前版本号\n  test-notify  发送一条带操作按钮的 GNOME 原生测试通知",
   "linux.cli.init_created": "已生成新的 Fedora Ed25519 身份密钥（私钥已安全保存）。",
   "linux.cli.init_loaded": "已加载现有 Fedora Ed25519 身份密钥。",
-  "linux.cli.need_pair_args": "请提供 --code，或同时提供 --relay 与 --peer-pub。",
+  "linux.cli.need_pair_args": "请提供 --code，或提供 --peer-pub。不填 --relay 表示只走局域网。",
   "linux.cli.paired": "配对配置已写入: {{.Arg0}}",
   "linux.cli.fingerprint": "双端安全核对指纹: {{.Arg0}}",
   "linux.cli.public_key": "本机 Fedora Public Key (填入 Relay 与 Mac): {{.Arg0}}",

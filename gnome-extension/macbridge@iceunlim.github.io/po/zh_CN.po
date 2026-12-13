@@ -73,6 +73,30 @@ msgstr "通道：中继转发"
 msgid "gnome.prefs.title"
 msgstr "设置"
 
+msgid "gnome.prefs.connection"
+msgstr "连接"
+
+msgid "gnome.prefs.lan_group"
+msgstr "局域网设备"
+
+msgid "gnome.prefs.lan_peer"
+msgstr "手动地址"
+
+msgid "gnome.prefs.lan_peer_sub"
+msgstr "发现不到设备时，填写 Mac 的 IP:端口，例如 192.168.1.10:51234"
+
+msgid "gnome.prefs.lan_peer_invalid"
+msgstr "请填写 IP:端口，例如 192.168.1.10:51234"
+
+msgid "gnome.prefs.relay_group"
+msgstr "中继服务（可选）"
+
+msgid "gnome.prefs.relay_enabled"
+msgstr "启用中继服务"
+
+msgid "gnome.prefs.relay_enabled_sub"
+msgstr "跨网或局域网隔离时开启，作为备用转发通道"
+
 msgid "gnome.prefs.server"
 msgstr "中继地址"
 
@@ -207,3 +231,27 @@ msgstr "固定"
 
 msgid "gnome.history_delete"
 msgstr "删除"
+
+msgid "gnome.prefs.scan"
+msgstr "扫描"
+
+msgid "gnome.prefs.pair"
+msgstr "配对"
+
+msgid "gnome.prefs.remove"
+msgstr "移除"
+
+msgid "gnome.prefs.paired"
+msgstr "已配对"
+
+msgid "gnome.prefs.pair_code"
+msgstr "核对码：%s — 请在 Mac 上点击「允许配对」"
+
+msgid "gnome.prefs.pair_rejected"
+msgstr "对方拒绝了配对"
+
+msgid "gnome.prefs.pair_failed"
+msgstr "配对失败：%s"
+
+msgid "gnome.prefs.pair_ok"
+msgstr "已与「%s」配对"

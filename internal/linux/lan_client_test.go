@@ -322,6 +322,55 @@ func waitUntil(t *testing.T, d time.Duration, ok func() bool) {
 	t.Fatal("condition not met")
 }
 
+func TestLANClientUsesTheDialedMacKeyRatherThanTheDefault(t *testing.T) {
+	home, err := protocol.GenerateIdentityKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	office, err := protocol.GenerateIdentityKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	linuxID, err := protocol.GenerateIdentityKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ready := make(chan struct{}, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		if _, _, err := finishMacHandshake(conn, office, linuxID.Public, "office"); err == nil {
+			ready <- struct{}{}
+		}
+	}()
+	client := NewLANClient("home", linuxID, home.Public, nil, nil, nil)
+	defer client.Close()
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+	client.ReplaceDials("mdns:"+office.DeviceID(), []LANDial{{
+		Host:     "127.0.0.1",
+		Port:     port,
+		PairID:   "office",
+		PeerPub:  office.Public,
+		DeviceID: office.DeviceID(),
+	}}, true)
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("office mac handshake did not finish")
+	}
+	waitUntil(t, 2*time.Second, client.Ready)
+	if client.ActiveDeviceID() != office.DeviceID() {
+		t.Fatalf("active = %s", client.ActiveDeviceID())
+	}
+}
+
 func bytes32(b []byte) []byte { return b }
 
 func tNonce() []byte {

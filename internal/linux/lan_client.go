@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,8 +38,59 @@ type LANClient struct {
 	ready         bool
 	generation    int
 	endpoints     protocol.LANEndpoints
+	activeDevice  string
 	probeCancel   context.CancelFunc
 	sessionCancel context.CancelFunc
+	bySource      map[string][]LANDial
+	probing       bool
+}
+
+// LANTarget 是一个可探测的 Mac 局域网地址。
+type LANTarget struct {
+	Host string
+	Port uint16
+}
+
+// LANDial 是带对端身份的探测目标。不同 Mac 使用各自的公钥和配对号。
+type LANDial struct {
+	Host     string
+	Port     uint16
+	PairID   string
+	PeerPub  ed25519.PublicKey
+	DeviceID string
+}
+
+// ParseLANPeerAddr 解析手动填写的 host:port。空字符串不是错误，只是没有地址。
+func ParseLANPeerAddr(raw string) (LANTarget, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return LANTarget{}, false
+	}
+	host, portText, err := net.SplitHostPort(raw)
+	if err != nil || host == "" {
+		return LANTarget{}, false
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port <= 0 || port > 65535 {
+		return LANTarget{}, false
+	}
+	return LANTarget{Host: host, Port: uint16(port)}, true
+}
+
+// TargetsFromEndpoints 把中继下发的地址表转成可探测目标。
+func TargetsFromEndpoints(ep protocol.LANEndpoints) []LANTarget {
+	if ep.Port == 0 {
+		return nil
+	}
+	var targets []LANTarget
+	for _, host := range ep.IPs {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			continue
+		}
+		targets = append(targets, LANTarget{Host: host, Port: ep.Port})
+	}
+	return normalizeTargets(targets)
 }
 
 func NewLANClient(
@@ -51,10 +104,14 @@ func NewLANClient(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	var pub ed25519.PublicKey
+	if len(peerPub) == ed25519.PublicKeySize {
+		pub = append(ed25519.PublicKey(nil), peerPub...)
+	}
 	return &LANClient{
 		pairID:    pairID,
 		identity:  identity,
-		peerPub:   peerPub,
+		peerPub:   pub,
 		logger:    logger,
 		onPayload: onPayload,
 		onRoute:   onRoute,
@@ -63,11 +120,125 @@ func NewLANClient(
 	}
 }
 
+// SetPeer 更新中继和未标注来源的默认 Mac。已经建立的局域网会话保持不动。
+func (c *LANClient) SetPeer(pairID string, peerPub ed25519.PublicKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pairID != "" {
+		c.pairID = pairID
+	}
+	if len(peerPub) == ed25519.PublicKeySize {
+		c.peerPub = append(ed25519.PublicKey(nil), peerPub...)
+	}
+}
+
+// ActiveDeviceID 返回当前局域网会话对应的 Mac 设备号。还没连上时为空。
+func (c *LANClient) ActiveDeviceID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.ready {
+		return ""
+	}
+	return c.activeDevice
+}
+
+// DropIfDevice 只拆掉指定 Mac 的会话。其他探测目标留着，断线后的重试会跳过已经删掉的来源。
+func (c *LANClient) DropIfDevice(deviceID string) {
+	if deviceID == "" {
+		return
+	}
+	c.mu.Lock()
+	active := c.ready && c.activeDevice == deviceID
+	c.mu.Unlock()
+	if active {
+		c.failActive()
+	}
+}
+
 // Ready 报告当前是否已有可用的局域网会话。
 func (c *LANClient) Ready() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.ready
+}
+
+// ReplaceTargets 用当前默认 Mac 的公钥更新一个来源的地址。
+func (c *LANClient) ReplaceTargets(source string, targets []LANTarget, forceProbe bool) {
+	c.mu.Lock()
+	pairID := c.pairID
+	peer := append(ed25519.PublicKey(nil), c.peerPub...)
+	c.mu.Unlock()
+	deviceID := ""
+	if len(peer) == ed25519.PublicKeySize {
+		deviceID = protocol.DeviceIDFromPublicKey(peer)
+	}
+	dials := make([]LANDial, 0, len(targets))
+	for _, target := range targets {
+		dials = append(dials, LANDial{
+			Host:     target.Host,
+			Port:     target.Port,
+			PairID:   pairID,
+			PeerPub:  append(ed25519.PublicKey(nil), peer...),
+			DeviceID: deviceID,
+		})
+	}
+	c.ReplaceDials(source, dials, forceProbe)
+}
+
+// ReplaceDials 更新一个来源的探测目标。每个目标自带要连接的 Mac 公钥和配对号。
+// 已经连上时只记住新地址，不断开当前会话。
+func (c *LANClient) ReplaceDials(source string, dials []LANDial, forceProbe bool) {
+	norm := normalizeDials(dials)
+	c.mu.Lock()
+	if c.bySource == nil {
+		c.bySource = map[string][]LANDial{}
+	}
+	unchanged := sameDialList(c.bySource[source], norm)
+	c.bySource[source] = norm
+	if c.ready || (unchanged && (c.probing || !forceProbe)) {
+		c.mu.Unlock()
+		return
+	}
+	merged := mergeDials(c.bySource)
+	c.startProbeLocked(merged)
+}
+
+// Reprobe 在还没连上时，用已经记下的地址再探一次。
+func (c *LANClient) Reprobe() {
+	c.mu.Lock()
+	if c.ready || c.probing {
+		c.mu.Unlock()
+		return
+	}
+	merged := mergeDials(c.bySource)
+	c.startProbeLocked(merged)
+}
+
+func (c *LANClient) startProbeLocked(merged []LANDial) {
+	c.generation++
+	gen := c.generation
+	if c.probeCancel != nil {
+		c.probeCancel()
+	}
+	if len(merged) == 0 {
+		c.probeCancel = nil
+		c.probing = false
+		c.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.probeCancel = cancel
+	c.probing = true
+	c.mu.Unlock()
+	go func() {
+		c.probeDials(ctx, gen, merged, nil)
+		c.mu.Lock()
+		if c.generation == gen {
+			c.probing = false
+			c.probeCancel = nil
+		}
+		c.mu.Unlock()
+	}()
 }
 
 // SetRoute 在直连打开且端点有效时开始探测。关闭或空地址会拆掉现有会话。
@@ -126,6 +297,7 @@ func (c *LANClient) Close() {
 	c.conn = nil
 	c.cipher = nil
 	c.ready = false
+	c.activeDevice = ""
 	c.generation++
 	c.mu.Unlock()
 	if cancel != nil {
@@ -137,44 +309,81 @@ func (c *LANClient) Close() {
 }
 
 type pendingHandshake struct {
-	conn   net.Conn
-	cipher *protocol.SessionCipher
-	ack    []byte
+	conn     net.Conn
+	cipher   *protocol.SessionCipher
+	ack      []byte
+	host     string
+	port     uint16
+	deviceID string
 }
 
 func (c *LANClient) probe(ctx context.Context, gen int, ep protocol.LANEndpoints) {
+	c.mu.Lock()
+	pairID := c.pairID
+	peer := append(ed25519.PublicKey(nil), c.peerPub...)
+	c.mu.Unlock()
+	deviceID := ""
+	if len(peer) == ed25519.PublicKeySize {
+		deviceID = protocol.DeviceIDFromPublicKey(peer)
+	}
+	dials := make([]LANDial, 0, len(ep.IPs))
+	for _, ip := range ep.IPs {
+		dials = append(dials, LANDial{
+			Host:     ip,
+			Port:     ep.Port,
+			PairID:   pairID,
+			PeerPub:  append(ed25519.PublicKey(nil), peer...),
+			DeviceID: deviceID,
+		})
+	}
+	c.probeDials(ctx, gen, dials, &ep)
+}
+
+func (c *LANClient) probeDials(ctx context.Context, gen int, dials []LANDial, fixed *protocol.LANEndpoints) {
 	got := make(chan *pendingHandshake, 1)
 	var wg sync.WaitGroup
-	for _, ip := range ep.IPs {
+	for _, dial := range dials {
 		wg.Add(1)
-		go func(ip string) {
+		go func(dial LANDial) {
 			defer wg.Done()
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || dial.Host == "" || dial.Port == 0 || dial.PairID == "" || len(dial.PeerPub) != ed25519.PublicKeySize {
 				return
 			}
 			dialer := net.Dialer{Timeout: 1500 * time.Millisecond}
-			conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(int(ep.Port))))
+			conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(dial.Host, strconv.Itoa(int(dial.Port))))
 			if err != nil {
 				return
 			}
-			hs, err := c.prepare(conn)
+			hs, err := c.prepare(conn, dial.PairID, dial.PeerPub)
 			if err != nil {
 				_ = conn.Close()
 				return
+			}
+			hs.host = dial.Host
+			hs.port = dial.Port
+			hs.deviceID = dial.DeviceID
+			if hs.deviceID == "" {
+				hs.deviceID = protocol.DeviceIDFromPublicKey(dial.PeerPub)
 			}
 			select {
 			case got <- hs:
 			default:
 				_ = conn.Close()
 			}
-		}(ip)
+		}(dial)
 	}
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
 		close(done)
 	}()
-
+	take := func(hs *pendingHandshake) {
+		ep := protocol.LANEndpoints{Port: hs.port, IPs: []string{hs.host}}
+		if fixed != nil {
+			ep = *fixed
+		}
+		c.commit(ctx, gen, ep, hs)
+	}
 	select {
 	case <-ctx.Done():
 		go func() {
@@ -185,12 +394,12 @@ func (c *LANClient) probe(ctx context.Context, gen int, ep protocol.LANEndpoints
 	case <-done:
 		select {
 		case hs := <-got:
-			c.commit(ctx, gen, ep, hs)
+			take(hs)
 		default:
 		}
 		return
 	case hs := <-got:
-		c.commit(ctx, gen, ep, hs)
+		take(hs)
 		go func() {
 			<-done
 			c.drainLost(got)
@@ -245,6 +454,7 @@ func (c *LANClient) adopt(gen int, hs *pendingHandshake, ep protocol.LANEndpoint
 	c.cipher = hs.cipher
 	c.ready = true
 	c.endpoints = ep
+	c.activeDevice = hs.deviceID
 	c.sessionCancel = cancel
 	c.mu.Unlock()
 	if oldCancel != nil {
@@ -253,7 +463,7 @@ func (c *LANClient) adopt(gen int, hs *pendingHandshake, ep protocol.LANEndpoint
 	if old != nil && old != hs.conn {
 		_ = old.Close()
 	}
-	c.logger.Info("lan session ready", "port", ep.Port)
+	c.logger.Info("lan session ready", "port", ep.Port, "device_id", hs.deviceID)
 	if c.onRoute != nil {
 		c.onRoute("lan")
 	}
@@ -261,7 +471,7 @@ func (c *LANClient) adopt(gen int, hs *pendingHandshake, ep protocol.LANEndpoint
 	go c.pingLoop(sessionCtx, hs.conn)
 }
 
-func (c *LANClient) prepare(conn net.Conn) (*pendingHandshake, error) {
+func (c *LANClient) prepare(conn net.Conn, pairID string, peerPub ed25519.PublicKey) (*pendingHandshake, error) {
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	defer conn.SetDeadline(time.Time{})
 
@@ -281,10 +491,10 @@ func (c *LANClient) prepare(conn net.Conn) (*pendingHandshake, error) {
 	resp := protocol.Envelope{
 		Version:   protocol.ProtocolVersion,
 		Op:        protocol.OpAuthResponse,
-		PairID:    c.pairID,
+		PairID:    pairID,
 		DeviceID:  c.identity.DeviceID(),
 		Timestamp: ts,
-		Signature: c.identity.SignAuthChallenge(nonce, c.pairID, ts),
+		Signature: c.identity.SignAuthChallenge(nonce, pairID, ts),
 	}
 	raw, err := json.Marshal(resp)
 	if err != nil {
@@ -323,7 +533,7 @@ func (c *LANClient) prepare(conn net.Conn) (*pendingHandshake, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := protocol.VerifyHandshake(c.peerPub, hello.SessionID, hello.Role, peerEK, hello.Signature); err != nil {
+	if err := protocol.VerifyHandshake(peerPub, hello.SessionID, hello.Role, peerEK, hello.Signature); err != nil {
 		return nil, err
 	}
 	myEK, err := protocol.GenerateEphemeralKey()
@@ -431,6 +641,7 @@ func (c *LANClient) dropIfConn(conn net.Conn) {
 	c.cipher = nil
 	was := c.ready
 	c.ready = false
+	c.activeDevice = ""
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -458,6 +669,7 @@ func (c *LANClient) failActive() {
 	c.cipher = nil
 	was := c.ready
 	c.ready = false
+	c.activeDevice = ""
 	c.endpoints = protocol.LANEndpoints{}
 	c.mu.Unlock()
 	if cancel != nil {
@@ -469,6 +681,89 @@ func (c *LANClient) failActive() {
 	if was && c.onRoute != nil {
 		c.onRoute("relay")
 	}
+}
+
+func normalizeTargets(in []LANTarget) []LANTarget {
+	seen := map[LANTarget]struct{}{}
+	var out []LANTarget
+	for _, target := range in {
+		if target.Host == "" || target.Port == 0 {
+			continue
+		}
+		if _, ok := seen[target]; ok {
+			continue
+		}
+		seen[target] = struct{}{}
+		out = append(out, target)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Host == out[j].Host {
+			return out[i].Port < out[j].Port
+		}
+		return out[i].Host < out[j].Host
+	})
+	return out
+}
+
+func sameTargetList(a, b []LANTarget) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeDials(in []LANDial) []LANDial {
+	seen := map[string]struct{}{}
+	var out []LANDial
+	for _, dial := range in {
+		if dial.Host == "" || dial.Port == 0 {
+			continue
+		}
+		key := dial.DeviceID + "\n" + dial.Host + "\n" + strconv.Itoa(int(dial.Port))
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, dial)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Host == out[j].Host {
+			if out[i].Port == out[j].Port {
+				return out[i].DeviceID < out[j].DeviceID
+			}
+			return out[i].Port < out[j].Port
+		}
+		return out[i].Host < out[j].Host
+	})
+	return out
+}
+
+func sameDialList(a, b []LANDial) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Host != b[i].Host || a[i].Port != b[i].Port || a[i].PairID != b[i].PairID || a[i].DeviceID != b[i].DeviceID {
+			return false
+		}
+		if !ed25519.PublicKey(a[i].PeerPub).Equal(b[i].PeerPub) {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeDials(sources map[string][]LANDial) []LANDial {
+	var all []LANDial
+	for _, dials := range sources {
+		all = append(all, dials...)
+	}
+	return normalizeDials(all)
 }
 
 func sameEndpoints(a, b protocol.LANEndpoints) bool {

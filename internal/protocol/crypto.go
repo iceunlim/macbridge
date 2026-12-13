@@ -23,6 +23,8 @@ import (
 const (
 	authDomainPrefix      = "macbridge-auth-v1\n"
 	handshakeDomainPrefix = "macbridge-hs-v1\n"
+	pairRequestDomain     = "macbridge-pair-req-v1\n"
+	pairPendingDomain     = "macbridge-pair-pending-v1\n"
 	hkdfInfoMacToLinux    = "macbridge-v1-mac-to-linux"
 	hkdfInfoLinuxToMac    = "macbridge-v1-linux-to-mac"
 )
@@ -124,6 +126,55 @@ func (k *IdentityKeyPair) SignAuthChallenge(nonce []byte, pairID string, ts int6
 	msg := BuildAuthSignBytes(nonce, pairID, k.DeviceID(), ts)
 	sig := ed25519.Sign(k.Private, msg)
 	return base64.StdEncoding.EncodeToString(sig)
+}
+
+// PairRequestSignBytes 是 Linux 用身份私钥对挑战 nonce 的签名原文。
+// 域前缀避免和中继鉴权签名混用。时间戳由调用方另行核对，不放进原文。
+func PairRequestSignBytes(nonce []byte) []byte {
+	out := make([]byte, 0, len(pairRequestDomain)+len(nonce))
+	out = append(out, pairRequestDomain...)
+	return append(out, nonce...)
+}
+
+// PairPendingSignBytes 是 Mac 对同一挑战 nonce 和 Linux 设备号的签名原文。
+func PairPendingSignBytes(nonce []byte, linuxDeviceID string) []byte {
+	out := make([]byte, 0, len(pairPendingDomain)+len(nonce)+len(linuxDeviceID))
+	out = append(out, pairPendingDomain...)
+	out = append(out, nonce...)
+	return append(out, linuxDeviceID...)
+}
+
+// SignPairRequest 证明这把私钥持有 pair_request 里的公钥。
+func (k *IdentityKeyPair) SignPairRequest(nonce []byte) string {
+	sig := ed25519.Sign(k.Private, PairRequestSignBytes(nonce))
+	return base64.StdEncoding.EncodeToString(sig)
+}
+
+// VerifyPairRequest 用 Linux 公布的公钥校验配对请求签名。
+func VerifyPairRequest(pub ed25519.PublicKey, nonce []byte, sigB64 string) error {
+	return verifySig(pub, PairRequestSignBytes(nonce), sigB64)
+}
+
+// SignPairPending 证明这把私钥持有 pair_pending 里的 Mac 公钥。
+func (k *IdentityKeyPair) SignPairPending(nonce []byte, linuxDeviceID string) string {
+	sig := ed25519.Sign(k.Private, PairPendingSignBytes(nonce, linuxDeviceID))
+	return base64.StdEncoding.EncodeToString(sig)
+}
+
+// VerifyPairPending 用 Mac 公布的公钥校验 pair_pending 签名。
+func VerifyPairPending(pub ed25519.PublicKey, nonce []byte, linuxDeviceID, sigB64 string) error {
+	return verifySig(pub, PairPendingSignBytes(nonce, linuxDeviceID), sigB64)
+}
+
+func verifySig(pub ed25519.PublicKey, msg []byte, sigB64 string) error {
+	sig, err := base64.StdEncoding.DecodeString(sigB64)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return ErrInvalidSignature
+	}
+	if !ed25519.Verify(pub, msg, sig) {
+		return ErrInvalidSignature
+	}
+	return nil
 }
 
 // VerifyAuthChallenge 校验客户端针对 Relay 挑战的 Ed25519 签名。

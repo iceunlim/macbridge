@@ -53,11 +53,9 @@ func DecodePairBundle(code string) (PairBundle, error) {
 }
 
 // ValidatePairBundle 验证配对包的必备字段和公钥长度。
+// relay_url 允许为空，表示只走局域网。非空时必须是 ws:// 或 wss://。
 func ValidatePairBundle(b PairBundle) error {
-	if b.RelayURL == "" {
-		return errors.New("pair bundle missing relay_url")
-	}
-	if !strings.HasPrefix(b.RelayURL, "wss://") && !strings.HasPrefix(b.RelayURL, "ws://") {
+	if b.RelayURL != "" && !strings.HasPrefix(b.RelayURL, "wss://") && !strings.HasPrefix(b.RelayURL, "ws://") {
 		return errors.New("relay_url must start with wss:// or ws://")
 	}
 	if b.PairID == "" {

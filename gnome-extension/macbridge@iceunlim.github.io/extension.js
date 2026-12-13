@@ -57,7 +57,7 @@ export default class MacBridgeExtension extends Extension {
         this._cancellable = null;
         this._reconnectSourceId = 0;
         this._suppressUntilUs = 0;
-        this._status = {connected: false, peerOnline: false, transport: 'relay'};
+        this._status = {connected: false, peerOnline: false, transport: ''};
         this._local = {
             sync_clipboard: true,
             sync_sms: true,
@@ -73,13 +73,13 @@ export default class MacBridgeExtension extends Extension {
             focus: true,
         };
         this._maxClipBytes = MAX_CLIPBOARD_BYTES;
-        this._lanMaxClipBytes = 200 * 1024 * 1024;
+        this._lanMaxClipBytes = 50 * 1024 * 1024;
+        this._relayEnabled = true;
         this._kinds = {text: true, rtf: true, image: true, files: true};
         this._historyEnabled = false;
         this._historyPending = null;
         this._historyMenuOpen = false;
         this._suppressHistoryActivate = false;
-        this._pendingOffer = null;
         this._updating = false;
         this._tips = new Map();
 
@@ -107,7 +107,6 @@ export default class MacBridgeExtension extends Extension {
         this._clearReconnectTimer();
         this._closeConnection();
 
-        this._pendingOffer = null;
         if (this._indicator) {
             this._indicator.destroy();
             this._indicator = null;
@@ -270,10 +269,9 @@ export default class MacBridgeExtension extends Extension {
     }
 
     _clipLimit() {
-        // 局域网直连时大内容走不设总上限的 Lazy Pull，不在扩展侧拦截。
-        if (this._status.transport === 'lan')
-            return Number.MAX_SAFE_INTEGER;
-        return this._maxClipBytes || MAX_CLIPBOARD_BYTES;
+        return this._status.transport === 'lan'
+            ? Math.min(this._lanMaxClipBytes, 63 * 1024 * 1024)
+            : Math.min(this._maxClipBytes, 63 * 1024 * 1024);
     }
 
     _refreshUI() {
@@ -288,9 +286,15 @@ export default class MacBridgeExtension extends Extension {
         } else if (this._status.connected && this._status.peerOnline) {
             this._statusItem.label.text = text.connected;
             this._icon.opacity = 255;
-            const route = this._status.transport === 'lan' ? text.routeLan : text.routeRelay;
+            const route = this._status.transport === 'lan'
+                ? text.routeLan
+                : (this._status.transport === 'relay' ? text.routeRelay : '');
             this._setTip(this._statusItem, route);
         } else if (this._status.connected) {
+            this._statusItem.label.text = text.waitingPeer;
+            this._icon.opacity = 180;
+            this._setTip(this._statusItem, '');
+        } else if (this._relayEnabled === false) {
             this._statusItem.label.text = text.waitingPeer;
             this._icon.opacity = 180;
             this._setTip(this._statusItem, '');
@@ -373,7 +377,7 @@ export default class MacBridgeExtension extends Extension {
             this._status = {
                 connected: Boolean(msg.connected),
                 peerOnline: Boolean(msg.peer_online),
-                transport: msg.transport === 'lan' ? 'lan' : 'relay',
+                transport: msg.transport === 'lan' ? 'lan' : (msg.transport === 'relay' ? 'relay' : ''),
             };
             this._refreshUI();
             return;
@@ -390,6 +394,8 @@ export default class MacBridgeExtension extends Extension {
                 this._local.sync_focus = msg.sync_focus;
             if (typeof msg.auto_copy_otp === 'boolean')
                 this._local.auto_copy_otp = msg.auto_copy_otp;
+            if (typeof msg.relay_enabled === 'boolean')
+                this._relayEnabled = msg.relay_enabled;
 
             if (msg.settings) {
                 this._master = {
@@ -420,16 +426,7 @@ export default class MacBridgeExtension extends Extension {
         if (msg.type === 'set_clip' && this._clipboard) {
             // 抑制接下来 500ms 内自身写入触发的 owner-changed 事件
             this._suppressUntilUs = GLib.get_monotonic_time() + 500000;
-            this._clearLazy();
             this._applyRemoteClip(msg);
-            return;
-        }
-        if (msg.type === 'set_clip_offer' && msg.offer) {
-            this._installLazyOffer(msg.offer);
-            return;
-        }
-        if (msg.type === 'offer_ready') {
-            this._completeOffer(msg);
             return;
         }
         if (msg.type === 'history_list_resp') {
@@ -446,47 +443,6 @@ export default class MacBridgeExtension extends Extension {
             else if (!msg.ok)
                 this._showHistoryMessage(this._historyErrorText(msg.error));
         }
-    }
-
-    // GNOME Shell 51 的 GJS 不支持覆写带异步回调参数的 Meta.SelectionSource.vfunc_read_async。
-    // 收到大块 offer 时，由守护进程按当前通道（局域网/中继）分片拉取落盘后写入 St.Clipboard。
-    _installLazyOffer(offer) {
-        if (!offer || !offer.offer_id)
-            return;
-        this._pendingOffer = offer;
-        const mime = offer.kind === 'files'
-            ? 'text/uri-list'
-            : (offer.mime || 'text/plain;charset=utf-8');
-        this._sendJSON({type: 'pull_offer', offer_id: offer.offer_id, mime});
-    }
-
-    _completeOffer(msg) {
-        if (!msg || !this._clipboard)
-            return;
-        const offer = this._pendingOffer;
-        if (!offer || msg.offer_id !== offer.offer_id) {
-            if (msg.file_path)
-                this._readIPCFile(msg.file_path);
-            return;
-        }
-        this._pendingOffer = null;
-        if (msg.error) {
-            if (msg.file_path)
-                this._readIPCFile(msg.file_path);
-            return;
-        }
-        this._suppressUntilUs = GLib.get_monotonic_time() + 500000;
-        this._applyRemoteClip({
-            mime: msg.mime || (offer.kind === 'files' ? 'text/uri-list' : offer.mime),
-            text: msg.text,
-            text_fallback: msg.text_fallback || offer.text_fallback || '',
-            file_path: msg.file_path,
-            data_b64: msg.data_b64,
-        });
-    }
-
-    _clearLazy() {
-        this._pendingOffer = null;
     }
 
     _applyRemoteClip(msg) {

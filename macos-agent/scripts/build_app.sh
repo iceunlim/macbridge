@@ -61,6 +61,12 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <true/>
     <key>NSContactsUsageDescription</key>
     <string>Resolve SMS and caller numbers to contact names. 用于将短信与来电号码解析为通讯录联系人姓名。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Discover and connect to paired MacBridge devices on the local network. 用于在局域网内发现并直连已配对的 MacBridge 设备。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_macbridge._tcp</string>
+    </array>
 </dict>
 </plist>
 PLIST

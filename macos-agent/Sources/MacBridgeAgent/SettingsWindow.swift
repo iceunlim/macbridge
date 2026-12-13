@@ -4,6 +4,13 @@ import MacBridgeCore
 import ServiceManagement
 import SwiftUI
 
+struct PairedLinuxRow: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let shortID: String
+    let status: String
+}
+
 enum DiskAccessState {
     case unused
     case checking
@@ -21,10 +28,21 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         config: AgentConfig,
         updater: UpdateController,
         diskAccess: @escaping () -> DiskAccessState,
+        lanPort: @escaping () -> UInt16,
+        peers: @escaping () -> [PairedLinuxRow],
+        onRemove: @escaping (AgentConfig) -> Void,
         onClearHistory: @escaping () -> Bool,
         onSave: @escaping (AgentConfig) -> Void
     ) {
-        let model = SettingsFormModel(config: config, diskAccess: diskAccess, onClearHistory: onClearHistory, onSave: onSave)
+        let model = SettingsFormModel(
+            config: config,
+            diskAccess: diskAccess,
+            lanPort: lanPort,
+            peers: peers,
+            onRemove: onRemove,
+            onClearHistory: onClearHistory,
+            onSave: onSave
+        )
         self.model = model
         let hosting = NSHostingController(rootView: SettingsRoot(model: model, updater: updater))
         let window = KeyableWindow(contentViewController: hosting)
@@ -34,19 +52,36 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         window.hidesOnDeactivate = false
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.isReleasedWhenClosed = false
-        window.setContentSize(NSSize(width: 560, height: 520))
-        window.minSize = NSSize(width: 520, height: 440)
+        window.setContentSize(NSSize(width: 560, height: 640))
+        window.minSize = NSSize(width: 520, height: 480)
         super.init(window: window)
         window.delegate = self
         model.closeWindow = { [weak window] in window?.close() }
         model.reload(config)
+        model.refreshPeers()
         model.refreshPermissions()
         model.refreshLaunchAtLogin()
+        model.refreshLANPort()
+    }
+
+    func refreshPeers() {
+        model.refreshPeers()
+    }
+
+    func reloadConfig(_ config: AgentConfig) {
+        model.reload(config)
+        model.refreshPeers()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         model.refreshPermissions()
         model.refreshLaunchAtLogin()
+        model.refreshLANPort()
+        model.refreshPeers()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        model.commit()
     }
 
     func refreshPermissions() {
@@ -79,7 +114,10 @@ private enum RelayTone {
 @MainActor
 private final class SettingsFormModel: ObservableObject {
     @Published var launchOn = false
+    @Published var relayEnabled = false
     @Published var relay = ""
+    @Published var lanPort = 0
+    @Published var listeningPort: UInt16 = 0
     @Published var result = ""
     @Published var tone = RelayTone.idle
     @Published var maxMiB = 10
@@ -91,42 +129,66 @@ private final class SettingsFormModel: ObservableObject {
     @Published var clipRTF = true
     @Published var clipImage = true
     @Published var clipFiles = true
-    @Published var lanDirect = true
-    @Published var lanMaxMiB = 200
-    @Published var markTransient = true
+    @Published var lanMaxMiB = 50
     @Published var historyEnabled = false
     @Published var historyMaxItems = HistoryLimits.defaultItems
     @Published var historyMaxMB = HistoryLimits.defaultMegabytes
     @Published var historyNote = ""
     @Published var disk = DiskAccessState.checking
     @Published var contacts = ContactsAccess.notDetermined
+    @Published var paired: [PairedLinuxRow] = []
 
     fileprivate var closeWindow: () -> Void = {}
     private var config: AgentConfig
     private let diskAccess: () -> DiskAccessState
+    private let lanPortProvider: () -> UInt16
+    private let peerProvider: () -> [PairedLinuxRow]
+    private let onRemove: (AgentConfig) -> Void
     private let onClearHistory: () -> Bool
     private let onSave: (AgentConfig) -> Void
     private var applyingLaunch = false
+    private var loading = false
     private var historyNoteTask: Task<Void, Never>?
 
     init(
         config: AgentConfig,
         diskAccess: @escaping () -> DiskAccessState,
+        lanPort: @escaping () -> UInt16,
+        peers: @escaping () -> [PairedLinuxRow],
+        onRemove: @escaping (AgentConfig) -> Void,
         onClearHistory: @escaping () -> Bool,
         onSave: @escaping (AgentConfig) -> Void
     ) {
         self.config = config
         self.diskAccess = diskAccess
+        self.lanPortProvider = lanPort
+        self.peerProvider = peers
+        self.onRemove = onRemove
         self.onClearHistory = onClearHistory
         self.onSave = onSave
     }
 
+    func refreshPeers() {
+        paired = peerProvider()
+    }
+
+    func removePeer(_ id: String) {
+        let next = config.removingLinuxPeer(deviceID: id)
+        config = next
+        onRemove(next)
+        refreshPeers()
+    }
+
     func reload(_ config: AgentConfig) {
+        loading = true
+        defer { loading = false }
         self.config = config
         let shared = config.sharedSettings()
+        relayEnabled = config.relay_enabled
         relay = config.relay_url
+        lanPort = Int(config.lan_port)
         let mib = max(1, shared.max_clip_bytes / (1024 * 1024))
-        maxMiB = min(1024, mib)
+        maxMiB = min(63, mib)
         patterns = SettingsText.render(lines: shared.otp_patterns)
         keywords = SettingsText.render(lines: shared.otp_keywords ?? [])
         excluded = SettingsText.render(lines: shared.otp_excluded_numbers)
@@ -135,13 +197,16 @@ private final class SettingsFormModel: ObservableObject {
         clipRTF = shared.clip_rtf
         clipImage = shared.clip_image
         clipFiles = shared.clip_files
-        lanDirect = shared.lan_direct_enabled
         let lanMiB = max(1, shared.lan_max_clip_bytes / (1024 * 1024))
-        lanMaxMiB = min(1024, lanMiB)
-        markTransient = shared.mark_transient
+        lanMaxMiB = min(63, lanMiB)
         historyEnabled = shared.history_enabled
+        refreshLANPort()
         historyMaxItems = shared.history_max_items
         historyMaxMB = shared.history_max_mb
+    }
+
+    func refreshLANPort() {
+        listeningPort = lanPortProvider()
     }
 
     func refreshPermissions() {
@@ -210,20 +275,29 @@ private final class SettingsFormModel: ObservableObject {
         }
     }
 
-    func save() {
-        let relay = relay.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard RelayEndpoint.healthURL(from: relay) != nil else {
-            result = L10n.text("settings.relay_invalid")
-            tone = .bad
-            return
+    /// 即时或失焦提交当前设置。开启中继但地址尚不合法时先不落盘中继地址，保留输入框供用户继续填写。
+    func commit(validateRelay: Bool = false) {
+        guard !loading else { return }
+        let trimmedRelay = relay.trimmingCharacters(in: .whitespacesAndNewlines)
+        let relayValid = RelayEndpoint.healthURL(from: trimmedRelay) != nil
+        if relayEnabled && !relayValid {
+            if validateRelay && !trimmedRelay.isEmpty {
+                result = L10n.text("settings.relay_invalid")
+                tone = .bad
+            }
+        } else if tone == .bad && (relayValid || !relayEnabled) {
+            result = ""
+            tone = .idle
         }
         let keywordLines = SettingsText.lines(keywords)
+        let relayMiB = min(63, max(1, maxMiB))
+        let lanMiB = min(63, max(1, lanMaxMiB))
         let shared = SharedSettings(
             enable_clipboard: config.enable_clipboard,
             enable_sms: config.enable_sms,
             enable_calls: config.enable_calls,
             enable_focus: config.enable_focus,
-            max_clip_bytes: max(1, maxMiB) * 1024 * 1024,
+            max_clip_bytes: relayMiB * 1024 * 1024,
             otp_keywords: keywordLines.isEmpty ? nil : keywordLines,
             otp_patterns: SettingsText.lines(patterns),
             otp_excluded_numbers: SettingsText.lines(excluded),
@@ -231,20 +305,33 @@ private final class SettingsFormModel: ObservableObject {
             clip_rtf: clipRTF,
             clip_image: clipImage,
             clip_files: clipFiles,
-            lan_direct_enabled: lanDirect,
-            lan_max_clip_bytes: max(1, lanMaxMiB) * 1024 * 1024,
-            mark_transient: markTransient,
+            lan_direct_enabled: true,
+            lan_max_clip_bytes: lanMiB * 1024 * 1024,
             history_enabled: historyEnabled,
             history_max_items: historyMaxItems,
             history_max_mb: historyMaxMB
         )
         var next = config.applying(shared)
-        next.relay_url = relay
+        if !relayEnabled {
+            next.relay_enabled = false
+            if relayValid || trimmedRelay.isEmpty {
+                next.relay_url = trimmedRelay
+            }
+        } else if relayValid {
+            next.relay_enabled = true
+            next.relay_url = trimmedRelay
+        }
+        let port = min(65535, max(0, lanPort))
+        next.lan_port = UInt16(port)
         let ignoredLines = SettingsText.lines(ignored)
         next.ignored_apps = ignoredLines.isEmpty ? AgentConfig.defaultIgnoredApps : ignoredLines
+        guard next != config else { return }
         config = next
         onSave(next)
-        closeWindow()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.refreshLANPort()
+            self?.refreshPeers()
+        }
     }
 
     func clearHistory() {
@@ -275,31 +362,23 @@ private struct SettingsRoot: View {
     @ObservedObject var updater: UpdateController
 
     var body: some View {
-        VStack(spacing: 0) {
-            TabView {
-                GeneralSettings(model: model)
-                    .tabItem { Label(L10n.text("settings.group_general"), systemImage: "gearshape") }
-                OTPSettings(model: model)
-                    .tabItem { Label(L10n.text("settings.group_otp"), systemImage: "number") }
-                ClipboardSettings(model: model)
-                    .tabItem { Label(L10n.text("settings.group_clipboard"), systemImage: "doc.on.clipboard") }
-                UpdateSettings(updater: updater)
-                    .tabItem { Label(L10n.text("settings.group_updates"), systemImage: "arrow.triangle.2.circlepath") }
-            }
-            Divider()
-            HStack {
-                Spacer()
-                Button(L10n.text("settings.save"), action: model.save)
-                    .keyboardShortcut(.defaultAction)
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+        TabView {
+            GeneralSettings(model: model)
+                .tabItem { Label(L10n.text("settings.group_general"), systemImage: "gearshape") }
+            OTPSettings(model: model)
+                .tabItem { Label(L10n.text("settings.group_otp"), systemImage: "number") }
+            ClipboardSettings(model: model)
+                .tabItem { Label(L10n.text("settings.group_clipboard"), systemImage: "doc.on.clipboard") }
+            UpdateSettings(updater: updater)
+                .tabItem { Label(L10n.text("settings.group_updates"), systemImage: "arrow.triangle.2.circlepath") }
         }
     }
 }
 
 private struct GeneralSettings: View {
+    private enum Field: Hashable { case lanPort, relay }
     @ObservedObject var model: SettingsFormModel
+    @FocusState private var focused: Field?
 
     var body: some View {
         Form {
@@ -308,6 +387,59 @@ private struct GeneralSettings: View {
                     get: { model.launchOn },
                     set: { model.setLaunch($0) }
                 ))
+            }
+            Section(L10n.text("settings.lan_section")) {
+                Text(model.listeningPort > 0
+                    ? L10n.format("settings.lan_broadcast", [String(model.listeningPort)])
+                    : L10n.text("settings.lan_port_down"))
+                    .foregroundStyle(.secondary)
+                Text(L10n.format("settings.lan_broadcast_name", [currentLANAdvertisedName()]))
+                    .foregroundStyle(.secondary)
+                TextField(L10n.text("settings.lan_fixed_port"), value: $model.lanPort, format: IntegerFormatStyle<Int>().grouping(.never))
+                    .focused($focused, equals: .lanPort)
+                    .onSubmit { model.commit() }
+                    .help(L10n.text("settings.lan_fixed_port_help"))
+            }
+            Section(L10n.text("settings.paired_devices")) {
+                if model.paired.isEmpty {
+                    Text(L10n.text("settings.paired_empty"))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.paired) { peer in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(peer.name)
+                                Text("\(peer.shortID) · \(peer.status)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(L10n.text("settings.remove_device")) {
+                                model.removePeer(peer.id)
+                            }
+                        }
+                    }
+                }
+            }
+            Section(L10n.text("settings.relay_section")) {
+                Toggle(L10n.text("settings.relay_enabled"), isOn: $model.relayEnabled)
+                    .help(L10n.text("settings.relay_enabled_help"))
+                    .onChange(of: model.relayEnabled) { _, _ in
+                        model.commit(validateRelay: false)
+                    }
+                if model.relayEnabled {
+                    TextField(L10n.text("settings.relay"), text: $model.relay, prompt: Text("wss://host:9999/ws"))
+                        .focused($focused, equals: .relay)
+                        .onSubmit { model.commit(validateRelay: true) }
+                    HStack {
+                        Button(L10n.text("settings.test"), action: model.testRelay)
+                        Text(model.result)
+                            .foregroundStyle(resultColor)
+                            .lineLimit(1)
+                            .help(model.result)
+                        Spacer(minLength: 0)
+                    }
+                }
             }
             Section(L10n.text("settings.perm")) {
                 permissionRow(
@@ -327,21 +459,16 @@ private struct GeneralSettings: View {
                     action: model.requestContacts
                 )
             }
-            Section(L10n.text("settings.relay")) {
-                TextField("", text: $model.relay, prompt: Text("wss://host:9999/ws"))
-                    .labelsHidden()
-                HStack {
-                    Button(L10n.text("settings.test"), action: model.testRelay)
-                    Text(model.result)
-                        .foregroundStyle(resultColor)
-                        .lineLimit(1)
-                        .help(model.result)
-                    Spacer(minLength: 0)
-                }
-            }
         }
         .formStyle(.grouped)
         .padding(20)
+        .onChange(of: focused) { oldField, _ in
+            if oldField == .relay {
+                model.commit(validateRelay: true)
+            } else if oldField == .lanPort {
+                model.commit()
+            }
+        }
     }
 
     private var diskStatus: String {
@@ -405,13 +532,19 @@ private struct OTPSettings: View {
     var body: some View {
         Form {
             Section(L10n.text("settings.otp_patterns")) {
-                LinedEditor(text: $model.patterns, placeholder: L10n.text("settings.placeholder_patterns"), height: 88)
+                LinedEditor(text: $model.patterns, placeholder: L10n.text("settings.placeholder_patterns"), height: 88) {
+                    model.commit()
+                }
             }
             Section(L10n.text("settings.otp_keywords")) {
-                LinedEditor(text: $model.keywords, placeholder: L10n.text("settings.placeholder_keywords"), height: 72)
+                LinedEditor(text: $model.keywords, placeholder: L10n.text("settings.placeholder_keywords"), height: 72) {
+                    model.commit()
+                }
             }
             Section(L10n.text("settings.otp_excluded")) {
-                LinedEditor(text: $model.excluded, placeholder: L10n.text("settings.placeholder_excluded"), height: 72)
+                LinedEditor(text: $model.excluded, placeholder: L10n.text("settings.placeholder_excluded"), height: 72) {
+                    model.commit()
+                }
             }
         }
         .formStyle(.grouped)
@@ -426,38 +559,45 @@ private struct ClipboardSettings: View {
         Form {
             Section(L10n.text("settings.clip_kinds")) {
                 Toggle(L10n.text("settings.clip_text"), isOn: $model.clipText)
+                    .onChange(of: model.clipText) { _, _ in model.commit() }
                 Toggle(L10n.text("settings.clip_rtf"), isOn: $model.clipRTF)
                     .help(L10n.text("settings.clip_rtf_help"))
+                    .onChange(of: model.clipRTF) { _, _ in model.commit() }
                 Toggle(L10n.text("settings.clip_image"), isOn: $model.clipImage)
+                    .onChange(of: model.clipImage) { _, _ in model.commit() }
                 Toggle(L10n.text("settings.clip_files"), isOn: $model.clipFiles)
+                    .onChange(of: model.clipFiles) { _, _ in model.commit() }
             }
-            Section(L10n.text("settings.group_clipboard")) {
-                LabeledContent(L10n.text("settings.clip_limit")) {
+            Section(L10n.text("settings.clip_direct")) {
+                LabeledContent(L10n.text("settings.lan_clip_limit")) {
                     HStack(spacing: 8) {
-                        Text("\(model.maxMiB)")
+                        Text("\(model.lanMaxMiB)")
                             .monospacedDigit()
                             .frame(minWidth: 32, alignment: .trailing)
-                        Stepper("", value: $model.maxMiB, in: 1...1024)
+                        Stepper("", value: $model.lanMaxMiB, in: 1...63)
                             .labelsHidden()
+                            .onChange(of: model.lanMaxMiB) { _, _ in model.commit() }
                     }
                 }
-                Toggle(L10n.text("settings.lan_direct"), isOn: $model.lanDirect)
-                    LabeledContent(L10n.text("settings.lan_clip_limit")) {
+                .help(L10n.text("settings.lan_clip_limit_help"))
+                if model.relayEnabled {
+                    LabeledContent(L10n.text("settings.clip_limit")) {
                         HStack(spacing: 8) {
-                            Text("\(model.lanMaxMiB)")
+                            Text("\(model.maxMiB)")
                                 .monospacedDigit()
                                 .frame(minWidth: 32, alignment: .trailing)
-                            Stepper("", value: $model.lanMaxMiB, in: 1...1024)
+                            Stepper("", value: $model.maxMiB, in: 1...63)
                                 .labelsHidden()
+                                .onChange(of: model.maxMiB) { _, _ in model.commit() }
                         }
                     }
-                    .help(L10n.text("settings.lan_clip_limit_help"))
-                Toggle(L10n.text("settings.mark_transient"), isOn: $model.markTransient)
-                    .help(L10n.text("settings.mark_transient_help"))
+                    .help(L10n.text("settings.relay_clip_limit_help"))
+                }
             }
             Section(L10n.text("settings.history_section")) {
                 Toggle(L10n.text("settings.history_enabled"), isOn: $model.historyEnabled)
                     .help(L10n.text("settings.history_help"))
+                    .onChange(of: model.historyEnabled) { _, _ in model.commit() }
                 if model.historyEnabled {
                     LabeledContent(L10n.text("settings.history_max_items")) {
                         HStack(spacing: 8) {
@@ -466,6 +606,7 @@ private struct ClipboardSettings: View {
                                 .frame(minWidth: 40, alignment: .trailing)
                             Stepper("", value: $model.historyMaxItems, in: 10...1000, step: 10)
                                 .labelsHidden()
+                                .onChange(of: model.historyMaxItems) { _, _ in model.commit() }
                         }
                     }
                     LabeledContent(L10n.text("settings.history_max_mb")) {
@@ -475,6 +616,7 @@ private struct ClipboardSettings: View {
                                 .frame(minWidth: 40, alignment: .trailing)
                             Stepper("", value: $model.historyMaxMB, in: 20...2048, step: 20)
                                 .labelsHidden()
+                                .onChange(of: model.historyMaxMB) { _, _ in model.commit() }
                         }
                     }
                     Button(L10n.text("settings.history_clear"), action: model.clearHistory)
@@ -486,7 +628,9 @@ private struct ClipboardSettings: View {
                 }
             }
             Section(L10n.text("settings.ignored_apps")) {
-                LinedEditor(text: $model.ignored, placeholder: L10n.text("settings.placeholder_ignored"), height: 120)
+                LinedEditor(text: $model.ignored, placeholder: L10n.text("settings.placeholder_ignored"), height: 120) {
+                    model.commit()
+                }
             }
         }
         .formStyle(.grouped)
@@ -575,11 +719,19 @@ private struct LinedEditor: View {
     @Binding var text: String
     let placeholder: String
     let height: CGFloat
+    var onBlur: () -> Void = {}
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             TextEditor(text: $text)
                 .font(.system(size: 13))
+                .focused($isFocused)
+                .onChange(of: isFocused) { oldVal, newVal in
+                    if oldVal && !newVal {
+                        onBlur()
+                    }
+                }
                 .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
                 .scrollContentBackground(.hidden)
             if text.isEmpty {

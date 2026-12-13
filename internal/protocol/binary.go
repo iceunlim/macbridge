@@ -144,14 +144,13 @@ func DecompressRawDeflate(src []byte, maxOut int) ([]byte, error) {
 }
 
 // carriesBinaryBody 表示这类载荷的原文放在内层 body，而不是 JSON。
-// clipboard_sync 与 clip_chunk 都走这条路径；其它类型即使传入 body 也会丢掉。
+// 只有 clipboard_sync 带正文；其它类型即使传入 body 也会丢掉。
 func carriesBinaryBody(typ string) bool {
-	return typ == MsgTypeClipboard || typ == MsgTypeClipChunk
+	return typ == MsgTypeClipboard
 }
 
 // EncodeInner 把 Payload JSON 和可选 body 打成内层明文。
 // 剪贴板带 body 时从 JSON 去掉 text 和 data_b64，避免和正文重复。
-// clip_chunk 的分片字节同样放在 body，不能当成普通控制消息丢掉。
 func EncodeInner(p *Payload, body []byte) ([]byte, error) {
 	if p == nil {
 		return nil, errors.New("nil payload")
