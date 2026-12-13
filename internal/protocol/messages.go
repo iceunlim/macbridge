@@ -24,12 +24,13 @@ const (
 	OpRelayData     = "relay_data"
 	OpError         = "error"
 
-	MsgTypeClipboard      = "clipboard_sync"
-	MsgTypeSMS            = "sms_received"
-	MsgTypeCall           = "call_event"
-	MsgTypeDoNotDisturb   = "dnd_state"
-	MsgTypeSettingsSync   = "settings_sync"
-	MsgTypeSettingsUpdate = "settings_update"
+	MsgTypeClipboard    = "clipboard_sync"
+	MsgTypeSMS          = "sms_received"
+	MsgTypeCall         = "call_event"
+	MsgTypeDoNotDisturb = "dnd_state"
+	MsgTypeRulesGet     = "rules_get"
+	MsgTypeRulesPut     = "rules_put"
+	MsgTypeRulesState   = "rules_state"
 
 	MaxClipboardBytes = 10 * 1024 * 1024 // 10 MiB
 	MaxEnvelopeBytes  = 16 * 1024 * 1024 // 含 Base64 膨胀与 JSON 信封
@@ -72,11 +73,13 @@ type DoNotDisturbState struct {
 	Enabled bool `json:"enabled"`
 }
 
-// SharedSettings 是两端一起改的设置。Mac 的 config.json 是唯一落盘来源。
+// SharedSettings 是 Mac（主端）保存并下发的规则与主开关状态。明文只留在 Mac 和 Linux，中继看不到。
+// Enable* 表示 Mac 主开关是否开启；Linux 自身的从开关保存在本机 config.json，不走这里回写。
 type SharedSettings struct {
 	EnableClipboard    bool     `json:"enable_clipboard"`
 	EnableSMS          bool     `json:"enable_sms"`
 	EnableCalls        bool     `json:"enable_calls"`
+	EnableFocus        bool     `json:"enable_focus"`
 	MaxClipBytes       int      `json:"max_clip_bytes"`
 	OTPKeywords        []string `json:"otp_keywords,omitempty"`
 	OTPPatterns        []string `json:"otp_patterns"`
@@ -145,10 +148,11 @@ func ValidatePayload(p *Payload) error {
 		if p.DND == nil {
 			return errors.New("dnd payload missing body")
 		}
-	case MsgTypeSettingsSync, MsgTypeSettingsUpdate:
+	case MsgTypeRulesPut, MsgTypeRulesState:
 		if p.Settings == nil {
 			return errors.New("settings payload missing body")
 		}
+	case MsgTypeRulesGet:
 	default:
 		return fmt.Errorf("unknown payload type %q", p.Type)
 	}

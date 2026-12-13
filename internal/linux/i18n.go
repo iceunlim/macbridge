@@ -1,10 +1,16 @@
 package linux
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+
+	"github.com/nicksnyder/go-i18n/v2/i18n"
+	"golang.org/x/text/language"
+
+	"github.com/iceunlim/macbridge/locales"
 )
 
 var (
@@ -33,20 +39,61 @@ func useChinese() bool {
 	return strings.Contains(strings.ToLower(effectiveLocale()), "zh")
 }
 
-// Tr 按当前 locale 返回文案。locale 含 zh 时用中文，否则用英文。
-func Tr(en, zh string) string {
-	if useChinese() {
-		return zh
-	}
-	return en
+// T 按 key 取当前语言的模板。缺 key 时回退英文，再缺则返回 key。
+func T(key string) string {
+	return lookup(key, nil)
 }
 
-// Trf 按当前 locale 格式化文案。
-func Trf(enFmt, zhFmt string, args ...any) string {
-	if useChinese() {
-		return fmt.Sprintf(zhFmt, args...)
+// Tf 把 Arg0、Arg1 填进模板。
+func Tf(key string, args ...any) string {
+	data := make(map[string]any, len(args))
+	for i, arg := range args {
+		data[fmt.Sprintf("Arg%d", i)] = arg
 	}
-	return fmt.Sprintf(enFmt, args...)
+	return lookup(key, data)
+}
+
+func lookup(key string, data map[string]any) string {
+	bundle := translations()
+	if bundle == nil {
+		return key
+	}
+	tag := "en"
+	if useChinese() {
+		tag = "zh"
+	}
+	localizer := i18n.NewLocalizer(bundle, tag)
+	msg, err := localizer.Localize(&i18n.LocalizeConfig{
+		MessageID:    key,
+		TemplateData: data,
+	})
+	if err != nil || msg == "" {
+		return key
+	}
+	return msg
+}
+
+var (
+	bundleOnce sync.Once
+	bundle     *i18n.Bundle
+)
+
+func translations() *i18n.Bundle {
+	bundleOnce.Do(func() {
+		loaded := i18n.NewBundle(language.English)
+		loaded.RegisterUnmarshalFunc("json", json.Unmarshal)
+		for _, name := range []string{"en.json", "zh.json"} {
+			raw, err := locales.Files.ReadFile("linux/" + name)
+			if err != nil {
+				return
+			}
+			if _, err := loaded.ParseMessageFileBytes(raw, name); err != nil {
+				return
+			}
+		}
+		bundle = loaded
+	})
+	return bundle
 }
 
 // setLocaleOverride 注入 locale，供测试覆盖进程环境。返回的函数恢复原先设置。

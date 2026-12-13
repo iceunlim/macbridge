@@ -186,7 +186,7 @@ import TypedStreamUnarchiver
     )
     defer { watcher.stop() }
     watcher.start()
-    #expect(log.snapshot().health == [.standby(L10n.messagesDatabaseMissing())])
+    #expect(log.snapshot().health == [.standby(L10n.text("error.messages_missing"))])
 
     let staging = dir.appendingPathComponent("staging.db")
     let setup = try openReadWrite(staging.path)
@@ -213,7 +213,7 @@ import TypedStreamUnarchiver
     #expect(snapshot.messages.map(\.otp_code) == ["672910"])
     #expect(snapshot.messages.first?.sender_handle == "alice@example.com")
     #expect(snapshot.messages.first?.body == "登录验证码为672910")
-    #expect(snapshot.health.first == .standby(L10n.messagesDatabaseMissing()))
+    #expect(snapshot.health.first == .standby(L10n.text("error.messages_missing")))
     #expect(snapshot.health.last == .active)
 }
 
@@ -235,7 +235,7 @@ import TypedStreamUnarchiver
     defer { watcher.stop() }
     watcher.start()
 
-    #expect(log.snapshot().health == [.standby(L10n.messagesDatabaseSchema())])
+    #expect(log.snapshot().health == [.standby(L10n.text("error.messages_schema"))])
     #expect(log.snapshot().messages.isEmpty)
 }
 
@@ -347,7 +347,7 @@ import TypedStreamUnarchiver
     )
     defer { watcher.stop() }
     watcher.start()
-    #expect(log.snapshot().health == [.standby(L10n.fullDiskAccessRequired())])
+    #expect(log.snapshot().health == [.standby(L10n.text("error.fda"))])
     #expect(log.snapshot().messages.isEmpty)
 }
 

@@ -1,0 +1,176 @@
+msgid ""
+msgstr ""
+"Language: zh_CN\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "gnome.indicator"
+msgstr "MacBridge"
+
+msgid "gnome.waiting"
+msgstr "未连接"
+
+msgid "gnome.settings"
+msgstr "设置…"
+
+msgid "gnome.clipboard"
+msgstr "同步剪贴板"
+
+msgid "gnome.sms"
+msgstr "同步短信"
+
+msgid "gnome.calls"
+msgstr "同步来电"
+
+msgid "gnome.focus"
+msgstr "同步勿扰"
+
+msgid "gnome.auto_copy"
+msgstr "自动复制验证码"
+
+msgid "gnome.auto_copy_tip"
+msgstr "开启后，收到短信验证码时自动写入本机剪贴板（不转发给其他设备）。"
+
+msgid "gnome.auto_copy_disabled_tip"
+msgstr "需先开启「同步短信」后才生效。"
+
+msgid "gnome.tip.clipboard"
+msgstr "开启后，本机与 Mac 双向同步剪贴板。关闭后，仅本机停止，不影响其他设备。"
+
+msgid "gnome.tip.sms"
+msgstr "开启后，本机接收来自 Mac 的短信通知。关闭后，仅本机不再接收。"
+
+msgid "gnome.tip.calls"
+msgstr "开启后，本机接收来自 Mac 的来电通知。关闭后，仅本机不再接收。"
+
+msgid "gnome.focus_tip"
+msgstr "开启后，本机跟随 Mac 的勿扰与睡眠专注开启勿扰。关闭后，仅本机不跟随。"
+
+msgid "gnome.master_off_suffix"
+msgstr "（Mac 已关闭）"
+
+msgid "gnome.master_off_tip"
+msgstr "Mac 已关闭此项，当前暂停同步。本机开关偏好已保留。"
+
+msgid "gnome.daemon_down"
+msgstr "未连接"
+
+msgid "gnome.connected"
+msgstr "已连接"
+
+msgid "gnome.waiting_peer"
+msgstr "等待 Mac"
+
+msgid "gnome.reconnecting"
+msgstr "正在连接"
+
+msgid "gnome.prefs.title"
+msgstr "设置"
+
+msgid "gnome.prefs.server"
+msgstr "中继地址"
+
+msgid "gnome.prefs.test"
+msgstr "测试"
+
+msgid "gnome.prefs.testing"
+msgstr "正在测试中继…"
+
+msgid "gnome.prefs.relay_ok"
+msgstr "中继正常"
+
+msgid "gnome.prefs.relay_bad"
+msgstr "中继无响应（%s）"
+
+msgid "gnome.prefs.relay_invalid"
+msgstr "地址需要是 ws:// 或 wss://，并且以 /ws 结尾"
+
+msgid "gnome.prefs.placeholder_patterns"
+msgstr "每行一条正则。括号里的第一组是验证码，没有括号就用整段匹配。\n例：验证码[：:]([0-9]{4,8})"
+
+msgid "gnome.prefs.placeholder_keywords"
+msgstr "每行一个词，加在「验证码」「code」这些内置词后面。\n例：暗语"
+
+msgid "gnome.prefs.placeholder_excluded"
+msgstr "每行一个号码。这个号码附近的数字不会当成验证码。\n例：95588"
+
+msgid "gnome.prefs.otp"
+msgstr "验证码"
+
+msgid "gnome.prefs.patterns"
+msgstr "验证码正则"
+
+msgid "gnome.prefs.keywords"
+msgstr "额外关键词"
+
+msgid "gnome.prefs.excluded"
+msgstr "排除号码"
+
+msgid "gnome.prefs.save"
+msgstr "保存"
+
+msgid "gnome.prefs.disconnected"
+msgstr "连接已断开"
+
+msgid "gnome.prefs.relay_saved"
+msgstr "已保存这台电脑的中继地址"
+
+msgid "gnome.prefs.rules_pending"
+msgstr "已发给 Mac"
+
+msgid "gnome.prefs.rules_saved"
+msgstr "已由 Mac 保存"
+
+msgid "gnome.prefs.mac_offline"
+msgstr "Mac 不在线，规则没有保存"
+
+msgid "gnome.prefs.mac_offline_read"
+msgstr "尚未从 Mac 读取到规则，请确认 Mac 在线"
+
+msgid "gnome.prefs.send_failed"
+msgstr "发送失败"
+
+msgid "gnome.prefs.updates"
+msgstr "更新"
+
+msgid "gnome.prefs.current_version"
+msgstr "当前版本"
+
+msgid "gnome.prefs.auto_check"
+msgstr "自动检查更新"
+
+msgid "gnome.prefs.check_now"
+msgstr "检查更新"
+
+msgid "gnome.prefs.install_now"
+msgstr "立即更新"
+
+msgid "gnome.prefs.open_release"
+msgstr "发布说明"
+
+msgid "gnome.prefs.update_status"
+msgstr "状态"
+
+msgid "gnome.prefs.update_idle"
+msgstr "未检查"
+
+msgid "gnome.prefs.update_checking"
+msgstr "正在检查更新…"
+
+msgid "gnome.prefs.update_uptodate"
+msgstr "已是最新版本"
+
+msgid "gnome.prefs.update_available"
+msgstr "发现新版本 v%s"
+
+msgid "gnome.prefs.update_downloading"
+msgstr "正在下载并校验…"
+
+msgid "gnome.prefs.update_installing"
+msgstr "正在安装更新…"
+
+msgid "gnome.prefs.update_installed"
+msgstr "已更新到 v%s，守护进程正在重启；顶栏扩展需重新登录后生效"
+
+msgid "gnome.prefs.update_failed"
+msgstr "更新失败：%s"

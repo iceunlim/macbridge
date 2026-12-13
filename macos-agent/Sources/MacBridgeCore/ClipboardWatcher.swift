@@ -24,7 +24,6 @@ public final class ClipboardWatcher: @unchecked Sendable {
     private let lock = NSLock()
     private var timer: DispatchSourceTimer?
     private var lastChangeCount: Int = -1
-    private var paused: Bool = false
     private var injected = InjectionWindow()
 
     public init(
@@ -35,18 +34,6 @@ public final class ClipboardWatcher: @unchecked Sendable {
         self.ignoredBundleIDs = Set(ignoredBundleIDs)
         self.maxBytes = maxBytes
         self.onLocalChange = onLocalChange
-    }
-
-    public func setPaused(_ value: Bool) {
-        lock.lock()
-        paused = value
-        lock.unlock()
-    }
-
-    public func isPaused() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return paused
     }
 
     public func start() {
@@ -129,10 +116,6 @@ public final class ClipboardWatcher: @unchecked Sendable {
 
     private func pollPasteboard() {
         lock.lock()
-        if paused {
-            lock.unlock()
-            return
-        }
         let currentCount = NSPasteboard.general.changeCount
         if currentCount == lastChangeCount {
             lock.unlock()
@@ -264,6 +247,10 @@ public enum ClipboardReplay {
 struct InjectionWindow {
     var ttl: TimeInterval = 3
     private var expiry: [String: Date] = [:]
+
+    init(ttl: TimeInterval = 3) {
+        self.ttl = ttl
+    }
 
     func seen(_ hash: String, now: Date) -> Bool {
         guard let exp = expiry[hash] else { return false }

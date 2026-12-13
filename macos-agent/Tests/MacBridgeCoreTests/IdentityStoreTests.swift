@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 @testable import MacBridgeCore
 
@@ -83,6 +84,39 @@ import Testing
     #expect(decoded.otp_keywords == nil)
     #expect(decoded.otp_patterns == [])
     #expect(decoded.otp_excluded_numbers == [])
+    #expect(decoded.enable_focus == true)
+}
+
+@Test func movesExistingSeedFileIntoKeychain() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("macbridge-keychain-\(UUID().uuidString)", isDirectory: true)
+    let account = "test-\(UUID().uuidString)"
+    defer {
+        try? FileManager.default.removeItem(at: dir)
+        deleteTestKeychainItem(account)
+    }
+
+    let created = try IdentityStore(configDir: dir).loadOrCreateIdentity()
+    let keyURL = dir.appendingPathComponent("identity.key")
+    #expect(FileManager.default.fileExists(atPath: keyURL.path))
+
+    let migrated = try IdentityStore(configDir: dir, keychainAccount: account).loadOrCreateIdentity()
+    #expect(!migrated.created)
+    #expect(migrated.identity.deviceID == created.identity.deviceID)
+    #expect(!FileManager.default.fileExists(atPath: keyURL.path))
+
+    let again = try IdentityStore(configDir: dir, keychainAccount: account).loadOrCreateIdentity()
+    #expect(!again.created)
+    #expect(again.identity.seedBase64 == created.identity.seedBase64)
+}
+
+private func deleteTestKeychainItem(_ account: String) {
+    let query = [
+        kSecClass: kSecClassGenericPassword,
+        kSecAttrService: IdentityStore.keychainService,
+        kSecAttrAccount: account,
+    ] as CFDictionary
+    SecItemDelete(query)
 }
 
 private func permissionBits(_ path: String) throws -> Int {

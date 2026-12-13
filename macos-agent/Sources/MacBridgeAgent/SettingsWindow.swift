@@ -1,36 +1,55 @@
 import AppKit
+import Contacts
 import MacBridgeCore
+import ServiceManagement
+import SwiftUI
 
-/// 菜单栏「设置…」。共享项保存后发给 Linux；密码管理器列表只留在 Mac。
+enum DiskAccessState {
+    case unused
+    case checking
+    case missing
+    case granted
+}
+
+/// 菜单栏「设置…」。浮动窗口，不改变菜单栏应用的激活策略。
+/// 改中继地址后用原密钥重连。验证码规则经端到端通道同步，不写进中继。
 @MainActor
 final class SettingsWindow: NSWindowController, NSWindowDelegate {
-    private let onSave: (AgentConfig) -> Void
-    private var config: AgentConfig
+    private let model: SettingsFormModel
 
-    private let clipboardBox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let smsBox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let callsBox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let maxField = NSTextField()
-    private let patternsView = SettingsTextView(frame: .zero)
-    private let keywordsView = SettingsTextView(frame: .zero)
-    private let excludedView = SettingsTextView(frame: .zero)
-    private let ignoredView = SettingsTextView(frame: .zero)
-
-    init(config: AgentConfig, onSave: @escaping (AgentConfig) -> Void) {
-        self.config = config
-        self.onSave = onSave
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 520),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = L10n.settings().replacingOccurrences(of: "…", with: "")
+    init(
+        config: AgentConfig,
+        updater: UpdateController,
+        diskAccess: @escaping () -> DiskAccessState,
+        onSave: @escaping (AgentConfig) -> Void
+    ) {
+        let model = SettingsFormModel(config: config, diskAccess: diskAccess, onSave: onSave)
+        self.model = model
+        let hosting = NSHostingController(rootView: SettingsRoot(model: model, updater: updater))
+        let window = KeyableWindow(contentViewController: hosting)
+        window.title = L10n.text("settings.title")
+        window.styleMask = [.titled, .closable, .resizable]
+        window.level = .floating
+        window.hidesOnDeactivate = false
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 560, height: 520))
+        window.minSize = NSSize(width: 520, height: 440)
         super.init(window: window)
         window.delegate = self
-        window.contentView = build()
-        load(config.sharedSettings())
-        ignoredView.string = SettingsText.render(lines: config.ignored_apps)
+        model.closeWindow = { [weak window] in window?.close() }
+        model.reload(config)
+        model.refreshPermissions()
+        model.refreshLaunchAtLogin()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        model.refreshPermissions()
+        model.refreshLaunchAtLogin()
+    }
+
+    func refreshPermissions() {
+        model.refreshPermissions()
     }
 
     @available(*, unavailable)
@@ -39,121 +58,463 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
     }
 
     func show() {
-        window?.center()
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
-    }
-
-    private func build() -> NSView {
-        let zh = L10n.language == .zh
-        clipboardBox.title = zh ? "同步剪贴板" : "Sync clipboard"
-        smsBox.title = zh ? "同步短信" : "Sync SMS"
-        callsBox.title = zh ? "同步来电" : "Sync calls"
-        for box in [clipboardBox, smsBox, callsBox] {
-            box.setButtonType(.switch)
+        guard let window else { return }
+        window.level = .floating
+        DispatchQueue.main.async {
+            window.center()
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
         }
-
-        let relay = NSTextField(labelWithString: config.relay_url)
-        relay.lineBreakMode = .byTruncatingMiddle
-        maxField.placeholderString = "10"
-
-        let save = NSButton(title: zh ? "保存" : "Save", target: self, action: #selector(save))
-        save.bezelStyle = .rounded
-        save.keyEquivalent = "\r"
-
-        let form = NSStackView()
-        form.orientation = .vertical
-        form.alignment = .leading
-        form.spacing = 8
-        form.translatesAutoresizingMaskIntoConstraints = false
-        form.addArrangedSubview(label(zh ? "服务器（只读，改地址要重新配对）" : "Server (read-only; changing it means pairing again)"))
-        form.addArrangedSubview(relay)
-        form.addArrangedSubview(clipboardBox)
-        form.addArrangedSubview(smsBox)
-        form.addArrangedSubview(callsBox)
-        form.addArrangedSubview(label(zh ? "剪贴板上限（MiB）" : "Clipboard limit (MiB)"))
-        form.addArrangedSubview(maxField)
-        form.addArrangedSubview(label(zh ? "验证码正则，一行一条" : "OTP patterns, one per line"))
-        form.addArrangedSubview(scroll(patternsView, height: 72))
-        form.addArrangedSubview(label(zh ? "额外关键词，一行一条" : "Extra keywords, one per line"))
-        form.addArrangedSubview(scroll(keywordsView, height: 56))
-        form.addArrangedSubview(label(zh ? "排除号码，一行一条" : "Excluded numbers, one per line"))
-        form.addArrangedSubview(scroll(excludedView, height: 56))
-        form.addArrangedSubview(label(zh ? "前台时不同步剪贴板的 Mac 应用（仅本机）" : "Mac apps whose clipboard is ignored while frontmost (this Mac only)"))
-        form.addArrangedSubview(scroll(ignoredView, height: 56))
-        form.addArrangedSubview(save)
-
-        let clip = NSScrollView()
-        clip.hasVerticalScroller = true
-        clip.drawsBackground = false
-        clip.documentView = form
-        NSLayoutConstraint.activate([
-            form.widthAnchor.constraint(equalTo: clip.widthAnchor, constant: -24),
-        ])
-        return clip
-    }
-
-    private func label(_ text: String) -> NSTextField {
-        let field = NSTextField(labelWithString: text)
-        field.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        return field
-    }
-
-    private func scroll(_ text: SettingsTextView, height: CGFloat) -> NSScrollView {
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        scroll.documentView = text
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.heightAnchor.constraint(equalToConstant: height).isActive = true
-        scroll.widthAnchor.constraint(equalToConstant: 460).isActive = true
-        return scroll
-    }
-
-    private func load(_ shared: SharedSettings) {
-        clipboardBox.state = shared.enable_clipboard ? .on : .off
-        smsBox.state = shared.enable_sms ? .on : .off
-        callsBox.state = shared.enable_calls ? .on : .off
-        maxField.stringValue = String(max(1, shared.max_clip_bytes / (1024 * 1024)))
-        patternsView.string = SettingsText.render(lines: shared.otp_patterns)
-        keywordsView.string = SettingsText.render(lines: shared.otp_keywords ?? [])
-        excludedView.string = SettingsText.render(lines: shared.otp_excluded_numbers)
-    }
-
-    @objc private func save() {
-        let mib = Int(maxField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 10
-        let keywords = SettingsText.lines(keywordsView.string)
-        let shared = SharedSettings(
-            enable_clipboard: clipboardBox.state == .on,
-            enable_sms: smsBox.state == .on,
-            enable_calls: callsBox.state == .on,
-            max_clip_bytes: max(1, mib) * 1024 * 1024,
-            otp_keywords: keywords.isEmpty ? nil : keywords,
-            otp_patterns: SettingsText.lines(patternsView.string),
-            otp_excluded_numbers: SettingsText.lines(excludedView.string)
-        )
-        var next = config.applying(shared)
-        let ignored = SettingsText.lines(ignoredView.string)
-        next.ignored_apps = ignored.isEmpty ? AgentConfig.defaultIgnoredApps : ignored
-        config = next
-        onSave(next)
-        window?.close()
     }
 }
 
-private final class SettingsTextView: NSTextView {
-    override init(frame frameRect: NSRect) {
-        super.init(frame: NSRect(x: 0, y: 0, width: 440, height: 80))
-        isRichText = false
-        font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        isAutomaticQuoteSubstitutionEnabled = false
-        isHorizontallyResizable = false
-        isVerticallyResizable = true
-        textContainer?.widthTracksTextView = true
+private enum RelayTone {
+    case idle
+    case pending
+    case ok
+    case bad
+}
+
+@MainActor
+private final class SettingsFormModel: ObservableObject {
+    @Published var launchOn = false
+    @Published var relay = ""
+    @Published var result = ""
+    @Published var tone = RelayTone.idle
+    @Published var maxMiB = 10
+    @Published var patterns = ""
+    @Published var keywords = ""
+    @Published var excluded = ""
+    @Published var ignored = ""
+    @Published var disk = DiskAccessState.checking
+    @Published var contacts = ContactsAccess.notDetermined
+
+    fileprivate var closeWindow: () -> Void = {}
+    private var config: AgentConfig
+    private let diskAccess: () -> DiskAccessState
+    private let onSave: (AgentConfig) -> Void
+    private var applyingLaunch = false
+
+    init(config: AgentConfig, diskAccess: @escaping () -> DiskAccessState, onSave: @escaping (AgentConfig) -> Void) {
+        self.config = config
+        self.diskAccess = diskAccess
+        self.onSave = onSave
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError()
+    func reload(_ config: AgentConfig) {
+        self.config = config
+        let shared = config.sharedSettings()
+        relay = config.relay_url
+        let mib = max(1, shared.max_clip_bytes / (1024 * 1024))
+        maxMiB = min(1024, mib)
+        patterns = SettingsText.render(lines: shared.otp_patterns)
+        keywords = SettingsText.render(lines: shared.otp_keywords ?? [])
+        excluded = SettingsText.render(lines: shared.otp_excluded_numbers)
+        ignored = SettingsText.render(lines: config.ignored_apps)
     }
+
+    func refreshPermissions() {
+        disk = diskAccess()
+        contacts = ContactsAccess.current()
+    }
+
+    func refreshLaunchAtLogin() {
+        applyingLaunch = true
+        launchOn = SMAppService.mainApp.status == .enabled
+        applyingLaunch = false
+    }
+
+    func setLaunch(_ on: Bool) {
+        guard !applyingLaunch else { return }
+        launchOn = on
+        do {
+            if on {
+                try SMAppService.mainApp.register()
+                if SMAppService.mainApp.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            NSLog("登录项切换失败: \(error)")
+        }
+        refreshLaunchAtLogin()
+    }
+
+    func openDisk() {
+        openPrivacy("Privacy_AllFiles")
+    }
+
+    func requestContacts() {
+        switch ContactsAccess.current() {
+        case .notDetermined:
+            Task { @MainActor in
+                _ = try? await CNContactStore().requestAccess(for: .contacts)
+                self.refreshPermissions()
+            }
+        case .authorized:
+            break
+        case .limited, .denied, .restricted:
+            openPrivacy("Privacy_Contacts")
+        }
+    }
+
+    func testRelay() {
+        let relay = relay.trimmingCharacters(in: .whitespacesAndNewlines)
+        result = L10n.text("menu.testing")
+        tone = .pending
+        Task { @MainActor in
+            let report = await RelayEndpoint.checkHealth(relayURL: relay)
+            if report.ok {
+                self.result = L10n.text("menu.relay_ok")
+                self.tone = .ok
+            } else if report.detail.isEmpty {
+                self.result = L10n.text("settings.relay_invalid")
+                self.tone = .bad
+            } else {
+                self.result = L10n.format("menu.relay_bad", [report.detail])
+                self.tone = .bad
+            }
+        }
+    }
+
+    func save() {
+        let relay = relay.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard RelayEndpoint.healthURL(from: relay) != nil else {
+            result = L10n.text("settings.relay_invalid")
+            tone = .bad
+            return
+        }
+        let keywordLines = SettingsText.lines(keywords)
+        let shared = SharedSettings(
+            enable_clipboard: config.enable_clipboard,
+            enable_sms: config.enable_sms,
+            enable_calls: config.enable_calls,
+            enable_focus: config.enable_focus,
+            max_clip_bytes: max(1, maxMiB) * 1024 * 1024,
+            otp_keywords: keywordLines.isEmpty ? nil : keywordLines,
+            otp_patterns: SettingsText.lines(patterns),
+            otp_excluded_numbers: SettingsText.lines(excluded)
+        )
+        var next = config.applying(shared)
+        next.relay_url = relay
+        let ignoredLines = SettingsText.lines(ignored)
+        next.ignored_apps = ignoredLines.isEmpty ? AgentConfig.defaultIgnoredApps : ignoredLines
+        config = next
+        onSave(next)
+        closeWindow()
+    }
+
+    private func openPrivacy(_ anchor: String) {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(anchor)",
+            "x-apple.systempreferences:com.apple.preference.security?\(anchor)",
+        ]
+        for raw in candidates {
+            guard let url = URL(string: raw) else { continue }
+            if NSWorkspace.shared.open(url) { return }
+        }
+    }
+}
+
+private struct SettingsRoot: View {
+    @ObservedObject var model: SettingsFormModel
+    @ObservedObject var updater: UpdateController
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TabView {
+                GeneralSettings(model: model)
+                    .tabItem { Label(L10n.text("settings.group_general"), systemImage: "gearshape") }
+                OTPSettings(model: model)
+                    .tabItem { Label(L10n.text("settings.group_otp"), systemImage: "number") }
+                ClipboardSettings(model: model)
+                    .tabItem { Label(L10n.text("settings.group_clipboard"), systemImage: "doc.on.clipboard") }
+                UpdateSettings(updater: updater)
+                    .tabItem { Label(L10n.text("settings.group_updates"), systemImage: "arrow.triangle.2.circlepath") }
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button(L10n.text("settings.save"), action: model.save)
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+    }
+}
+
+private struct GeneralSettings: View {
+    @ObservedObject var model: SettingsFormModel
+
+    var body: some View {
+        Form {
+            Section(L10n.text("settings.group_general")) {
+                Toggle(L10n.text("settings.launch"), isOn: Binding(
+                    get: { model.launchOn },
+                    set: { model.setLaunch($0) }
+                ))
+            }
+            Section(L10n.text("settings.perm")) {
+                permissionRow(
+                    title: L10n.text("settings.disk"),
+                    tip: L10n.text("settings.disk_tip"),
+                    status: diskStatus,
+                    color: diskColor,
+                    button: diskButton,
+                    action: model.openDisk
+                )
+                permissionRow(
+                    title: L10n.text("settings.contacts"),
+                    tip: L10n.text("settings.contacts_tip"),
+                    status: contactsStatus,
+                    color: contactsColor,
+                    button: contactsButton,
+                    action: model.requestContacts
+                )
+            }
+            Section(L10n.text("settings.relay")) {
+                TextField("", text: $model.relay, prompt: Text("wss://host:9999/ws"))
+                    .labelsHidden()
+                HStack {
+                    Button(L10n.text("settings.test"), action: model.testRelay)
+                    Text(model.result)
+                        .foregroundStyle(resultColor)
+                        .lineLimit(1)
+                        .help(model.result)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding(20)
+    }
+
+    private var diskStatus: String {
+        switch model.disk {
+        case .unused: return L10n.text("settings.perm_unused")
+        case .checking: return L10n.text("settings.perm_checking")
+        case .missing: return L10n.text("settings.perm_missing")
+        case .granted: return L10n.text("settings.perm_granted")
+        }
+    }
+
+    private var diskColor: Color {
+        switch model.disk {
+        case .missing: return .orange
+        case .granted: return .green
+        case .unused, .checking: return .secondary
+        }
+    }
+
+    private var diskButton: String? {
+        model.disk == .missing ? L10n.text("settings.perm_open") : nil
+    }
+
+    private var contactsStatus: String {
+        switch model.contacts {
+        case .notDetermined: return L10n.text("settings.perm_not_asked")
+        case .authorized: return L10n.text("settings.perm_granted")
+        case .limited: return L10n.text("settings.perm_limited")
+        case .denied, .restricted: return L10n.text("settings.perm_denied")
+        }
+    }
+
+    private var contactsColor: Color {
+        switch model.contacts {
+        case .authorized: return .green
+        case .limited, .denied, .restricted: return .orange
+        case .notDetermined: return .secondary
+        }
+    }
+
+    private var contactsButton: String? {
+        switch model.contacts {
+        case .notDetermined: return L10n.text("settings.perm_ask")
+        case .authorized: return nil
+        case .limited, .denied, .restricted: return L10n.text("settings.perm_open")
+        }
+    }
+
+    private var resultColor: Color {
+        switch model.tone {
+        case .ok: return .green
+        case .bad: return .red
+        case .idle, .pending: return .secondary
+        }
+    }
+}
+
+private struct OTPSettings: View {
+    @ObservedObject var model: SettingsFormModel
+
+    var body: some View {
+        Form {
+            Section(L10n.text("settings.otp_patterns")) {
+                LinedEditor(text: $model.patterns, placeholder: L10n.text("settings.placeholder_patterns"), height: 88)
+            }
+            Section(L10n.text("settings.otp_keywords")) {
+                LinedEditor(text: $model.keywords, placeholder: L10n.text("settings.placeholder_keywords"), height: 72)
+            }
+            Section(L10n.text("settings.otp_excluded")) {
+                LinedEditor(text: $model.excluded, placeholder: L10n.text("settings.placeholder_excluded"), height: 72)
+            }
+        }
+        .formStyle(.grouped)
+        .padding(20)
+    }
+}
+
+private struct ClipboardSettings: View {
+    @ObservedObject var model: SettingsFormModel
+
+    var body: some View {
+        Form {
+            Section(L10n.text("settings.group_clipboard")) {
+                LabeledContent(L10n.text("settings.clip_limit")) {
+                    HStack(spacing: 8) {
+                        Text("\(model.maxMiB)")
+                            .monospacedDigit()
+                            .frame(minWidth: 32, alignment: .trailing)
+                        Stepper("", value: $model.maxMiB, in: 1...1024)
+                            .labelsHidden()
+                    }
+                }
+            }
+            Section(L10n.text("settings.ignored_apps")) {
+                LinedEditor(text: $model.ignored, placeholder: L10n.text("settings.placeholder_ignored"), height: 120)
+            }
+        }
+        .formStyle(.grouped)
+        .padding(20)
+    }
+}
+
+private struct UpdateSettings: View {
+    @ObservedObject var updater: UpdateController
+
+    private var lastCheckText: String {
+        guard let last = updater.lastCheck else { return L10n.text("update.never") }
+        return L10n.format("update.last_check", [last.formatted(date: .abbreviated, time: .shortened)])
+    }
+
+    var body: some View {
+        Form {
+            Section(L10n.text("settings.group_updates")) {
+                LabeledContent(L10n.text("update.current_version")) {
+                    Text("v\(updater.currentVersion)")
+                        .foregroundStyle(.secondary)
+                }
+                Toggle(L10n.text("update.auto_check"), isOn: $updater.autoCheckUpdates)
+                HStack {
+                    Button(L10n.text("update.check")) {
+                        Task { await updater.check() }
+                    }
+                    .disabled(updater.isBusy)
+                    Spacer()
+                    Text(lastCheckText)
+                        .foregroundStyle(.secondary)
+                }
+                statusView
+                Text(L10n.text("update.fda_note"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .padding(20)
+    }
+
+    @ViewBuilder
+    private var statusView: some View {
+        switch updater.state {
+        case .idle:
+            EmptyView()
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(L10n.text("update.checking")).foregroundStyle(.secondary)
+            }
+        case .upToDate:
+            Text(L10n.text("update.up_to_date")).foregroundStyle(.green)
+        case .available(let info):
+            VStack(alignment: .leading, spacing: 8) {
+                Text(L10n.format("update.available", [info.version]))
+                HStack {
+                    Button(L10n.text("update.install")) {
+                        Task { await updater.installAvailable() }
+                    }
+                    Button(L10n.text("update.open_page")) {
+                        NSWorkspace.shared.open(info.pageURL)
+                    }
+                }
+            }
+        case .downloading:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(L10n.text("update.downloading")).foregroundStyle(.secondary)
+            }
+        case .installing:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(L10n.text("update.installing")).foregroundStyle(.secondary)
+            }
+        case .failed(let message):
+            Text(message)
+                .foregroundStyle(.red)
+                .textSelection(.enabled)
+        }
+    }
+}
+
+private struct LinedEditor: View {
+    @Binding var text: String
+    let placeholder: String
+    let height: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            TextEditor(text: $text)
+                .font(.system(size: 13))
+                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
+                .scrollContentBackground(.hidden)
+            if text.isEmpty {
+                Text(placeholder)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, maxHeight: height, alignment: .topLeading)
+                    .padding(.top, 8)
+                    .padding(.leading, 5)
+                    .padding(.trailing, 8)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
+    }
+}
+
+private func permissionRow(
+    title: String,
+    tip: String,
+    status: String,
+    color: Color,
+    button: String?,
+    action: @escaping () -> Void
+) -> some View {
+    LabeledContent(title) {
+        HStack(spacing: 8) {
+            Text(status).foregroundStyle(color)
+            if let button {
+                Button(button, action: action)
+            }
+        }
+    }
+    .help(tip)
+}
+
+private final class KeyableWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 }

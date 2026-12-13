@@ -1,6 +1,33 @@
 import Contacts
 import Foundation
 
+/// 通讯录授权的当前结果。已允许和「仅限部分联系人」都能解析已授权范围内的姓名。
+public enum ContactsAccess: Sendable, Equatable {
+    case notDetermined
+    case authorized
+    case limited
+    case denied
+    case restricted
+
+    public static func current() -> ContactsAccess {
+        switch CNContactStore.authorizationStatus(for: .contacts) {
+        case .notDetermined: return .notDetermined
+        case .authorized: return .authorized
+        case .limited: return .limited
+        case .denied: return .denied
+        case .restricted: return .restricted
+        @unknown default: return .denied
+        }
+    }
+
+    public var canReadNames: Bool {
+        switch self {
+        case .authorized, .limited: return true
+        case .notDetermined, .denied, .restricted: return false
+        }
+    }
+}
+
 /// 通讯录查询的一次结果。失败不会被当成「已经加载完成」。
 enum ContactIndexLoad: Sendable {
     case unauthorized
@@ -173,7 +200,7 @@ public final class ContactResolver: @unchecked Sendable {
     }
 
     private static func isAuthorized() -> Bool {
-        CNContactStore.authorizationStatus(for: .contacts) == .authorized
+        ContactsAccess.current().canReadNames
     }
 
     private func loadIndex() -> ContactIndexLoad {

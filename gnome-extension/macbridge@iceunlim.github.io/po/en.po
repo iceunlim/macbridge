@@ -1,0 +1,176 @@
+msgid ""
+msgstr ""
+"Language: en\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "gnome.indicator"
+msgstr "MacBridge"
+
+msgid "gnome.waiting"
+msgstr "Not connected"
+
+msgid "gnome.settings"
+msgstr "Settings…"
+
+msgid "gnome.clipboard"
+msgstr "Sync Clipboard"
+
+msgid "gnome.sms"
+msgstr "Sync SMS"
+
+msgid "gnome.calls"
+msgstr "Sync Calls"
+
+msgid "gnome.focus"
+msgstr "Sync Do Not Disturb"
+
+msgid "gnome.auto_copy"
+msgstr "Auto-copy OTP"
+
+msgid "gnome.auto_copy_tip"
+msgstr "On: automatically copy incoming SMS codes to this computer's clipboard (not forwarded to other devices)."
+
+msgid "gnome.auto_copy_disabled_tip"
+msgstr "Enable \"Sync SMS\" first."
+
+msgid "gnome.tip.clipboard"
+msgstr "On: sync the clipboard both ways between this computer and the Mac. Off: stops on this computer only."
+
+msgid "gnome.tip.sms"
+msgstr "On: receive SMS notifications from the Mac. Off: stops on this computer only."
+
+msgid "gnome.tip.calls"
+msgstr "On: receive call notifications from the Mac. Off: stops on this computer only."
+
+msgid "gnome.focus_tip"
+msgstr "On: follow the Mac's Do Not Disturb and Sleep Focus on this computer. Off: stops on this computer only."
+
+msgid "gnome.master_off_suffix"
+msgstr " (Off on Mac)"
+
+msgid "gnome.master_off_tip"
+msgstr "Disabled on the Mac. Your local preference is kept."
+
+msgid "gnome.daemon_down"
+msgstr "Not connected"
+
+msgid "gnome.connected"
+msgstr "Connected"
+
+msgid "gnome.waiting_peer"
+msgstr "Waiting for Mac"
+
+msgid "gnome.reconnecting"
+msgstr "Connecting"
+
+msgid "gnome.prefs.title"
+msgstr "Settings"
+
+msgid "gnome.prefs.server"
+msgstr "Relay address"
+
+msgid "gnome.prefs.test"
+msgstr "Test"
+
+msgid "gnome.prefs.testing"
+msgstr "Testing relay…"
+
+msgid "gnome.prefs.relay_ok"
+msgstr "Relay is healthy"
+
+msgid "gnome.prefs.relay_bad"
+msgstr "Relay unreachable (%s)"
+
+msgid "gnome.prefs.relay_invalid"
+msgstr "Use ws:// or wss:// and end the path with /ws"
+
+msgid "gnome.prefs.placeholder_patterns"
+msgstr "One regular expression per line. The first capture group is the code; otherwise the whole match.\nExample: code[: ]([0-9]{4,8})"
+
+msgid "gnome.prefs.placeholder_keywords"
+msgstr "One word per line, added after built-in words such as code.\nExample: passphrase"
+
+msgid "gnome.prefs.placeholder_excluded"
+msgstr "One number per line. Digits near that number are not treated as a code.\nExample: 95588"
+
+msgid "gnome.prefs.otp"
+msgstr "OTP"
+
+msgid "gnome.prefs.patterns"
+msgstr "OTP patterns"
+
+msgid "gnome.prefs.keywords"
+msgstr "Extra keywords"
+
+msgid "gnome.prefs.excluded"
+msgstr "Excluded numbers"
+
+msgid "gnome.prefs.save"
+msgstr "Save"
+
+msgid "gnome.prefs.disconnected"
+msgstr "Disconnected"
+
+msgid "gnome.prefs.relay_saved"
+msgstr "Saved this computer's relay address"
+
+msgid "gnome.prefs.rules_pending"
+msgstr "Sent to the Mac"
+
+msgid "gnome.prefs.rules_saved"
+msgstr "Saved by the Mac"
+
+msgid "gnome.prefs.mac_offline"
+msgstr "The Mac is offline, so the rules were not saved"
+
+msgid "gnome.prefs.mac_offline_read"
+msgstr "Rules have not been loaded from the Mac yet; make sure the Mac is online"
+
+msgid "gnome.prefs.send_failed"
+msgstr "Send failed"
+
+msgid "gnome.prefs.updates"
+msgstr "Updates"
+
+msgid "gnome.prefs.current_version"
+msgstr "Current version"
+
+msgid "gnome.prefs.auto_check"
+msgstr "Check for updates automatically"
+
+msgid "gnome.prefs.check_now"
+msgstr "Check Now"
+
+msgid "gnome.prefs.install_now"
+msgstr "Install Update"
+
+msgid "gnome.prefs.open_release"
+msgstr "Release Notes"
+
+msgid "gnome.prefs.update_status"
+msgstr "Status"
+
+msgid "gnome.prefs.update_idle"
+msgstr "Not checked"
+
+msgid "gnome.prefs.update_checking"
+msgstr "Checking for updates…"
+
+msgid "gnome.prefs.update_uptodate"
+msgstr "Up to date"
+
+msgid "gnome.prefs.update_available"
+msgstr "Version v%s is available"
+
+msgid "gnome.prefs.update_downloading"
+msgstr "Downloading and verifying…"
+
+msgid "gnome.prefs.update_installing"
+msgstr "Installing update…"
+
+msgid "gnome.prefs.update_installed"
+msgstr "Updated to v%s. Daemon restarting; panel extension takes effect after next login."
+
+msgid "gnome.prefs.update_failed"
+msgstr "Update failed: %s"

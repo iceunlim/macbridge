@@ -1,7 +1,7 @@
 import Foundation
 
-/// 菜单栏、连接状态、模块状态和权限待机原因的中英文本。
-/// `zh` 开头的首选语言用中文，其余用英文。单测可临时切换，不读外部字符串表。
+/// 菜单和命令行文案。key 在代码里，模板在 `en.lproj` 与 `zh-Hans.lproj` 的 `Localizable.strings`。
+/// 首选语言含 zh 时用简体中文，否则用英文。缺 key 时返回 key。
 public enum L10n {
     public enum Language: String, Sendable {
         case zh
@@ -37,21 +37,19 @@ public enum L10n {
         holder.lock.unlock()
     }
 
+    public static func text(_ key: String, language: Language? = nil) -> String {
+        lookup(key, language: resolve(language))
+    }
+
+    public static func format(_ key: String, _ args: [String], language: Language? = nil) -> String {
+        let lang = resolve(language)
+        let template = text(key, language: lang)
+        let locale = Locale(identifier: lang == .zh ? "zh-Hans" : "en")
+        return String(format: template, locale: locale, arguments: args)
+    }
+
     public static func moduleName(_ module: Module, language: Language? = nil) -> String {
-        switch resolve(language) {
-        case .zh:
-            switch module {
-            case .clipboard: return "剪贴板"
-            case .sms: return "短信"
-            case .calls: return "来电"
-            }
-        case .en:
-            switch module {
-            case .clipboard: return "Clipboard"
-            case .sms: return "SMS"
-            case .calls: return "Calls"
-            }
-        }
+        text("module.\(module.rawValue)", language: language)
     }
 
     public static func moduleLine(
@@ -63,154 +61,84 @@ public enum L10n {
     ) -> String {
         let name = moduleName(module, language: language)
         let lang = resolve(language)
+        let detail: String
         if !enabled {
-            return join(name, lang == .zh ? "已关闭" : "Disabled", language: lang)
+            detail = text("module.disabled", language: lang)
+        } else if paused {
+            detail = text("module.paused", language: lang)
+        } else {
+            switch health {
+            case .active:
+                detail = text("module.active", language: lang)
+            case .standby(let reason):
+                detail = format("module.standby", [reason], language: lang)
+            case nil:
+                detail = text("module.checking", language: lang)
+            }
         }
-        if paused {
-            return join(name, lang == .zh ? "已暂停" : "Paused", language: lang)
-        }
-        switch health {
-        case .active:
-            return join(name, lang == .zh ? "活跃" : "Active", language: lang)
-        case .standby(let reason):
-            let label = lang == .zh ? "待机：\(reason)" : "Standby: \(reason)"
-            return join(name, label, language: lang)
-        case nil:
-            return join(name, lang == .zh ? "正在检查" : "Checking", language: lang)
-        }
-    }
-
-    public static func connectionUnconfigured(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "状态：未配置配对" : "Status: Not paired"
-    }
-
-    public static func connectionNeedsPairing(language: Language? = nil) -> String {
-        resolve(language) == .zh
-            ? "状态：请先执行 MacBridgeAgent pair 完成配对"
-            : "Status: Run MacBridgeAgent pair to finish pairing"
-    }
-
-    public static func connectionConfigError(_ detail: String, language: Language? = nil) -> String {
-        resolve(language) == .zh ? "状态：配置异常（\(detail)）" : "Status: Configuration error (\(detail))"
-    }
-
-    public static func connectionE2EE(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "状态：已连接 Fedora (E2EE)" : "Status: Connected to Fedora (E2EE)"
-    }
-
-    public static func connectionHandshaking(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "状态：正在建立端到端加密会话..." : "Status: Establishing end-to-end session..."
-    }
-
-    public static func connectionWaitingPeer(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "状态：已连中继 · 等待 Fedora 在线" : "Status: Relay connected · waiting for Fedora"
-    }
-
-    public static func connectionConnecting(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "状态：正在连接中继服务器..." : "Status: Connecting to relay..."
-    }
-
-    public static func pauseMenuTitle(
-        paused: Bool,
-        clipboard: Bool,
-        sms: Bool,
-        calls: Bool,
-        language: Language? = nil
-    ) -> String {
-        let scope = forwardingScope(
-            clipboard: clipboard,
-            sms: sms,
-            calls: calls,
-            language: language
-        )
-        switch resolve(language) {
-        case .zh:
-            return paused ? "恢复同步（已暂停\(scope)）" : "一键暂停同步（\(scope)）"
-        case .en:
-            return paused ? "Resume sync (paused: \(scope))" : "Pause sync (\(scope))"
-        }
-    }
-
-    public static func requestContacts(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "请求通讯录权限" : "Request Contacts Access"
-    }
-
-    public static func copyPublicKey(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "复制本机 Public Key" : "Copy Public Key"
-    }
-
-    public static func quit(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "退出 MacBridge" : "Quit MacBridge"
-    }
-
-    public static func settings(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "设置…" : "Settings…"
-    }
-
-    public static func messagesDatabaseMissing(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "短信数据库不存在" : "Messages database is missing"
-    }
-
-    public static func messagesDatabaseSchema(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "短信数据库结构异常" : "Messages database schema is unsupported"
-    }
-
-    public static func messagesDatabaseUnavailable(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "短信数据库不可用" : "Messages database is unavailable"
-    }
-
-    public static func fullDiskAccessRequired(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "未授予完全磁盘访问权限" : "Full Disk Access is required"
-    }
-
-    public static func notificationsDatabaseMissing(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "通知数据库不存在" : "Notification database is missing"
-    }
-
-    public static func notificationsDatabaseUnauthorized(language: Language? = nil) -> String {
-        resolve(language) == .zh
-            ? "无法读取通知数据库（可能未授予完全磁盘访问权限）"
-            : "Cannot read the notification database (Full Disk Access may be required)"
-    }
-
-    public static func notificationsDatabaseLocked(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "通知数据库暂时被锁定" : "Notification database is temporarily locked"
-    }
-
-    public static func notificationsDatabaseUnreadable(language: Language? = nil) -> String {
-        resolve(language) == .zh ? "通知数据库无法读取" : "Notification database is unreadable"
+        return format("module.line", [name, detail], language: lang)
     }
 
     private static func resolve(_ language: Language?) -> Language {
         language ?? self.language
     }
 
-    private static func join(_ name: String, _ detail: String, language: Language) -> String {
-        language == .zh ? "\(name)：\(detail)" : "\(name): \(detail)"
+    private static func lookup(_ key: String, language: Language) -> String {
+        let code = language == .zh ? "zh-Hans" : "en"
+        guard let bundle = stringsBundle(code) ?? moduleLproj(code) else { return key }
+        let value = String(
+            localized: String.LocalizationValue(stringLiteral: key),
+            bundle: bundle,
+            locale: Locale(identifier: code)
+        )
+        if value != key {
+            return value
+        }
+        return bundle.localizedString(forKey: key, value: key, table: "Localizable")
     }
 
-    private static func forwardingScope(
-        clipboard: Bool,
-        sms: Bool,
-        calls: Bool,
-        language: Language?
-    ) -> String {
-        let lang = resolve(language)
-        var parts: [String] = []
-        if clipboard {
-            parts.append(moduleName(.clipboard, language: lang))
+    /// `swift test` 通过 SwiftPM 的资源包取词条。安装后的应用不会走到这里。
+    private static func moduleLproj(_ code: String) -> Bundle? {
+        guard let path = Bundle.module.path(forResource: code, ofType: "lproj") else {
+            return nil
         }
-        let forwarded = [
-            sms ? moduleName(.sms, language: lang) : nil,
-            calls ? moduleName(.calls, language: lang) : nil
-        ].compactMap { $0 }
-        if !forwarded.isEmpty {
-            let body = forwarded.joined(separator: " / ")
-            parts.append(lang == .zh ? body + "转发" : body + " forwarding")
+        return Bundle(path: path)
+    }
+
+    /// 应用里 lproj 在 Contents/Resources。`swift test` 则在构建目录的资源包里。
+    private static func stringsBundle(_ code: String) -> Bundle? {
+        if let path = Bundle.main.path(forResource: code, ofType: "lproj"),
+           let bundle = Bundle(path: path) {
+            return bundle
         }
-        if parts.isEmpty {
-            return lang == .zh ? "同步" : "sync"
+        guard let resources = developmentResourceBundle(),
+              let path = resources.path(forResource: code, ofType: "lproj") else {
+            return nil
         }
-        return parts.joined(separator: lang == .zh ? "与" : " and ")
+        return Bundle(path: path)
+    }
+
+    private static func developmentResourceBundle() -> Bundle? {
+        let name = "MacBridgeMac_MacBridgeCore.bundle"
+        var starts: [URL] = [Bundle.main.bundleURL, Bundle.main.bundleURL.deletingLastPathComponent()]
+        if let exe = Bundle.main.executableURL {
+            starts.append(exe.deletingLastPathComponent())
+        }
+        for start in starts {
+            var dir = start
+            for _ in 0..<8 {
+                let candidate = dir.appendingPathComponent(name)
+                if let bundle = Bundle(url: candidate),
+                   bundle.path(forResource: "en", ofType: "lproj") != nil {
+                    return bundle
+                }
+                let parent = dir.deletingLastPathComponent()
+                if parent.path == dir.path {
+                    break
+                }
+                dir = parent
+            }
+        }
+        return nil
     }
 }

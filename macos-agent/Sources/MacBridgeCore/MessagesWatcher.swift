@@ -138,10 +138,10 @@ public final class MessagesWatcher: @unchecked Sendable {
         guard started else { return }
         switch DatabasePathProbe.status(of: databasePath) {
         case .missing:
-            enterStandby(L10n.messagesDatabaseMissing())
+            enterStandby(L10n.text("error.messages_missing"))
             return
         case .unauthorized:
-            enterStandby(L10n.fullDiskAccessRequired())
+            enterStandby(L10n.text("error.fda"))
             return
         case .present:
             break
@@ -360,12 +360,12 @@ public final class MessagesWatcher: @unchecked Sendable {
         let message = String(cString: sqlite3_errmsg(handle))
         let lower = message.lowercased()
         if lower.contains("no such table") || lower.contains("no such column") {
-            return L10n.messagesDatabaseSchema()
+            return L10n.text("error.messages_schema")
         }
         if Self.isPermissionMessage(lower) {
-            return L10n.fullDiskAccessRequired()
+            return L10n.text("error.fda")
         }
-        return L10n.messagesDatabaseUnavailable()
+        return L10n.text("error.messages_unavailable")
     }
 
     private func currentStamp() -> DBStamp {
@@ -408,15 +408,15 @@ public final class MessagesWatcher: @unchecked Sendable {
         let cantOpen = primary == SQLITE_CANTOPEN || lower.contains("unable to open")
         let missingHint = !exists || lower.contains("no such file") || lower.contains("enoent")
         if exists && cantOpen && !missingHint {
-            return L10n.fullDiskAccessRequired()
+            return L10n.text("error.fda")
         }
         if isPermissionMessage(lower) || primary == SQLITE_PERM || primary == SQLITE_AUTH {
-            return L10n.fullDiskAccessRequired()
+            return L10n.text("error.fda")
         }
         if missingHint {
-            return L10n.messagesDatabaseMissing()
+            return L10n.text("error.messages_missing")
         }
-        return L10n.messagesDatabaseUnavailable()
+        return L10n.text("error.messages_unavailable")
     }
 
     private static func isPermissionMessage(_ lower: String) -> Bool {

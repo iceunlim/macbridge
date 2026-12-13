@@ -23,13 +23,13 @@ public final class NotificationsWatcher: @unchecked Sendable {
         var reason: String {
             switch self {
             case .missing:
-                return L10n.notificationsDatabaseMissing()
+                return L10n.text("error.notifications_missing")
             case .unauthorized:
-                return L10n.notificationsDatabaseUnauthorized()
+                return L10n.text("error.notifications_unauthorized")
             case .locked:
-                return L10n.notificationsDatabaseLocked()
+                return L10n.text("error.notifications_locked")
             case .unreadable:
-                return L10n.notificationsDatabaseUnreadable()
+                return L10n.text("error.notifications_unreadable")
             }
         }
     }

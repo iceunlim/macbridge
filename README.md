@@ -15,7 +15,7 @@ The product boundary is [docs/design.md](docs/design.md).
 - **Bilingual UI.** Chinese when the preferred language contains `zh`, otherwise English.
 - **Zero-trust relay.** TLS 1.3 outside, an Ed25519 allowlist on the relay, and an ephemeral X25519 session between the peers. The relay never sees plaintext.
 
-The Mac menu-bar pause stops outbound clipboard, SMS, and calls, and ignores inbound clipboard. The GNOME indicator pauses clipboard sync only.
+Mac is the master and Linux clients are followers: turning a sync switch off on the Mac stops that service for all Linux clients (and marks it off on their menus while keeping their local preferences). Turning a switch off on a Linux client opts only that machine out.
 
 ## Architecture
 
@@ -74,7 +74,7 @@ Assume the VPS is honest-but-curious, or fully compromised. Defense sits on the 
 | Identity-key substitution | Pairing pins the peer public key out of band (`macbridge1:`). Each session's X25519 ephemeral key is signed by that long-term key. Both sides print the same 6-digit fingerprint (`NNN-NNN`); do not continue if they differ |
 | Replay or reordering | Nonce is 4 zero bytes plus the 8-byte big-endian `seq`. The receiver accepts only `seq > last accepted seq` (`seq` 0 is rejected). AAD is `macbridge-v1\|session_id\|direction\|seq` |
 | Compromise of one session | Every connection runs a new X25519 ECDH. HKDF-SHA256 (salt = session id) derives two independent 32-byte keys, info `macbridge-v1-mac-to-linux` and `macbridge-v1-linux-to-mac` |
-| Local key disclosure | The seed is not in `config.json`. On the Mac it is `~/Library/Application Support/MacBridge/identity.key` (directory `0700`, file `0600`). On Linux, [go-keyring](https://github.com/zalando/go-keyring) stores it in Secret Service under service `macbridge`. A `0600` file is used only when Secret Service is absent. If the service is up but refuses the write, MacBridge does not fall back to a file |
+| Local key disclosure | The seed is not in `config.json`. On the Mac it is in the login keychain, service `com.iceunlim.macbridge.identity`, account `identity-seed`, and it does not sync through iCloud. An older `~/Library/Application Support/MacBridge/identity.key` is copied into the keychain on first launch and then deleted. On Linux, [go-keyring](https://github.com/zalando/go-keyring) stores it in Secret Service under service `macbridge`. A `0600` file is used only when Secret Service is absent. If the service is up but refuses the write, MacBridge does not fall back to a file |
 
 `device_id` is `hex(SHA256(Ed25519 public key)[:16])`.
 
@@ -267,7 +267,7 @@ Path: `~/Library/Application Support/MacBridge/config.json` (mode `0600`). `MacB
 | `peer_pub` | The other device's Ed25519 public key, standard Base64 |
 | `ignored_apps` | Frontmost bundle ids whose clipboard is never synced. The list above is the default when the field is omitted |
 | `max_clip_bytes` | Per-item cap. Default 10485760. Larger items are skipped |
-| `enable_clipboard` / `enable_sms` / `enable_calls` | Turn a module off without touching the others. Default `true`. |
+| `enable_clipboard` / `enable_sms` / `enable_calls` | This device only. Turning one off does not change the other devices. Default `true`. |
 | `otp_keywords` | Omitted or `null`: built-in keywords only. An array is **appended** to the built-in keywords |
 | `otp_patterns` | User regular expressions, tried after Apple's OTP attribute and before the built-in rules. The first hit wins. Capture group 1 is the code when present; otherwise the whole match. A pattern that does not compile is skipped |
 | `otp_excluded_numbers` | Numbers you do not want treated as codes. Empty by default |

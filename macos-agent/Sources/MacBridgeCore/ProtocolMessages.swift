@@ -20,8 +20,9 @@ public enum ProtocolConst {
     public static let msgTypeSMS = "sms_received"
     public static let msgTypeCall = "call_event"
     public static let msgTypeDoNotDisturb = "dnd_state"
-    public static let msgTypeSettingsSync = "settings_sync"
-    public static let msgTypeSettingsUpdate = "settings_update"
+    public static let msgTypeRulesGet = "rules_get"
+    public static let msgTypeRulesPut = "rules_put"
+    public static let msgTypeRulesState = "rules_state"
 
     public static let maxClipboardBytes = 10 * 1024 * 1024
     public static let pairCodePrefix = "macbridge1:"
@@ -149,6 +150,52 @@ public enum ModuleHealth: Sendable, Equatable {
     case standby(String)
 }
 
+/// 把客户端用的 `wss://主机/ws` 换成可探测的 `/healthz`。
+public enum RelayEndpoint {
+    public static func healthURL(from relayURL: String) -> URL? {
+        guard var parts = URLComponents(string: relayURL) else { return nil }
+        switch parts.scheme {
+        case "wss": parts.scheme = "https"
+        case "ws": parts.scheme = "http"
+        case "https", "http": break
+        default: return nil
+        }
+        if parts.path.hasSuffix("/ws") {
+            parts.path = String(parts.path.dropLast(3)) + "/healthz"
+        } else if parts.path.isEmpty || parts.path == "/" {
+            parts.path = "/healthz"
+        } else {
+            return nil
+        }
+        return parts.url
+    }
+
+    /// 请求中继的 `/healthz`。地址不合法时 `detail` 为空。
+    public static func checkHealth(relayURL: String) async -> RelayHealthReport {
+        guard let url = healthURL(from: relayURL) else {
+            return RelayHealthReport(ok: false, detail: "")
+        }
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.httpMethod = "GET"
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let body = String(data: data, encoding: .utf8) ?? ""
+            if code == 200, body.contains("\"status\":\"ok\"") {
+                return RelayHealthReport(ok: true, detail: "")
+            }
+            return RelayHealthReport(ok: false, detail: "HTTP \(code)")
+        } catch {
+            return RelayHealthReport(ok: false, detail: error.localizedDescription)
+        }
+    }
+}
+
+public struct RelayHealthReport: Sendable {
+    public var ok: Bool
+    public var detail: String
+}
+
 public struct SMSReceived: Codable, Sendable {
     public var msg_id: String
     public var sender_name: String?
@@ -201,11 +248,12 @@ public struct DoNotDisturbState: Codable, Sendable, Equatable {
     }
 }
 
-/// 两端一起改的设置。服务器地址、密码管理器忽略列表和 Linux 自动复制不在这里。
+/// Mac（主端）保存并下发的规则与主开关状态。服务器地址、密码管理器忽略列表和 Linux 本机从开关不在这里。
 public struct SharedSettings: Codable, Sendable, Equatable {
     public var enable_clipboard: Bool
     public var enable_sms: Bool
     public var enable_calls: Bool
+    public var enable_focus: Bool
     public var max_clip_bytes: Int
     public var otp_keywords: [String]?
     public var otp_patterns: [String]
@@ -215,6 +263,7 @@ public struct SharedSettings: Codable, Sendable, Equatable {
         enable_clipboard: Bool,
         enable_sms: Bool,
         enable_calls: Bool,
+        enable_focus: Bool = true,
         max_clip_bytes: Int,
         otp_keywords: [String]?,
         otp_patterns: [String],
@@ -223,10 +272,34 @@ public struct SharedSettings: Codable, Sendable, Equatable {
         self.enable_clipboard = enable_clipboard
         self.enable_sms = enable_sms
         self.enable_calls = enable_calls
+        self.enable_focus = enable_focus
         self.max_clip_bytes = max_clip_bytes
         self.otp_keywords = otp_keywords
         self.otp_patterns = otp_patterns
         self.otp_excluded_numbers = otp_excluded_numbers
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enable_clipboard
+        case enable_sms
+        case enable_calls
+        case enable_focus
+        case max_clip_bytes
+        case otp_keywords
+        case otp_patterns
+        case otp_excluded_numbers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enable_clipboard = try c.decodeIfPresent(Bool.self, forKey: .enable_clipboard) ?? true
+        enable_sms = try c.decodeIfPresent(Bool.self, forKey: .enable_sms) ?? true
+        enable_calls = try c.decodeIfPresent(Bool.self, forKey: .enable_calls) ?? true
+        enable_focus = try c.decodeIfPresent(Bool.self, forKey: .enable_focus) ?? true
+        max_clip_bytes = try c.decodeIfPresent(Int.self, forKey: .max_clip_bytes) ?? ProtocolConst.maxClipboardBytes
+        otp_keywords = try c.decodeIfPresent([String].self, forKey: .otp_keywords)
+        otp_patterns = try c.decodeIfPresent([String].self, forKey: .otp_patterns) ?? []
+        otp_excluded_numbers = try c.decodeIfPresent([String].self, forKey: .otp_excluded_numbers) ?? []
     }
 }
 
@@ -316,6 +389,8 @@ public struct AgentConfig: Codable, Sendable {
     public var enable_clipboard: Bool
     public var enable_sms: Bool
     public var enable_calls: Bool
+    /// 打开后把这台 Mac 的勿扰状态发给所有 Linux。关闭后不再提供这项服务。
+    public var enable_focus: Bool
     /// 为 nil 时使用内置核心词；配置后追加到核心词，不删除核心词。
     public var otp_keywords: [String]?
     public var otp_patterns: [String]
@@ -331,6 +406,7 @@ public struct AgentConfig: Codable, Sendable {
         enable_clipboard: Bool = true,
         enable_sms: Bool = true,
         enable_calls: Bool = true,
+        enable_focus: Bool = true,
         otp_keywords: [String]? = nil,
         otp_patterns: [String] = [],
         otp_excluded_numbers: [String] = []
@@ -344,6 +420,7 @@ public struct AgentConfig: Codable, Sendable {
         self.enable_clipboard = enable_clipboard
         self.enable_sms = enable_sms
         self.enable_calls = enable_calls
+        self.enable_focus = enable_focus
         self.otp_keywords = otp_keywords
         self.otp_patterns = otp_patterns
         self.otp_excluded_numbers = otp_excluded_numbers
@@ -359,6 +436,7 @@ public struct AgentConfig: Codable, Sendable {
         case enable_clipboard
         case enable_sms
         case enable_calls
+        case enable_focus
         case otp_keywords
         case otp_patterns
         case otp_excluded_numbers
@@ -376,6 +454,7 @@ public struct AgentConfig: Codable, Sendable {
         enable_clipboard = try container.decodeIfPresent(Bool.self, forKey: .enable_clipboard) ?? true
         enable_sms = try container.decodeIfPresent(Bool.self, forKey: .enable_sms) ?? true
         enable_calls = try container.decodeIfPresent(Bool.self, forKey: .enable_calls) ?? true
+        enable_focus = try container.decodeIfPresent(Bool.self, forKey: .enable_focus) ?? true
         otp_keywords = try container.decodeIfPresent([String].self, forKey: .otp_keywords)
         otp_patterns = try container.decodeIfPresent([String].self, forKey: .otp_patterns) ?? []
         otp_excluded_numbers = try container.decodeIfPresent([String].self, forKey: .otp_excluded_numbers) ?? []
@@ -392,6 +471,7 @@ public struct AgentConfig: Codable, Sendable {
         try container.encode(enable_clipboard, forKey: .enable_clipboard)
         try container.encode(enable_sms, forKey: .enable_sms)
         try container.encode(enable_calls, forKey: .enable_calls)
+        try container.encode(enable_focus, forKey: .enable_focus)
         try container.encodeIfPresent(otp_keywords, forKey: .otp_keywords)
         try container.encode(otp_patterns, forKey: .otp_patterns)
         try container.encode(otp_excluded_numbers, forKey: .otp_excluded_numbers)
@@ -402,6 +482,7 @@ public struct AgentConfig: Codable, Sendable {
             enable_clipboard: enable_clipboard,
             enable_sms: enable_sms,
             enable_calls: enable_calls,
+            enable_focus: enable_focus,
             max_clip_bytes: max_clip_bytes,
             otp_keywords: otp_keywords,
             otp_patterns: otp_patterns,
@@ -409,12 +490,9 @@ public struct AgentConfig: Codable, Sendable {
         )
     }
 
-    /// 写回共享设置。配对地址和密码管理器忽略列表保持不动。空的关键词数组视为没配置。
+    /// 写回共享规则。三个开关只属于这台 Mac，不用对端的值覆盖。配对地址和密码管理器忽略列表保持不动。
     public func applying(_ shared: SharedSettings) -> AgentConfig {
         var next = self
-        next.enable_clipboard = shared.enable_clipboard
-        next.enable_sms = shared.enable_sms
-        next.enable_calls = shared.enable_calls
         next.max_clip_bytes = shared.max_clip_bytes
         let keywords = shared.otp_keywords ?? []
         next.otp_keywords = keywords.isEmpty ? nil : keywords
@@ -455,7 +533,11 @@ public struct AgentConfig: Codable, Sendable {
             return (current, fingerprint)
         }
         return (
-            AgentConfig(relay_url: relayURL, pair_id: pairID, peer_pub: peerPub),
+            AgentConfig(
+                relay_url: relayURL,
+                pair_id: pairID,
+                peer_pub: peerPub
+            ),
             fingerprint
         )
     }

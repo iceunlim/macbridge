@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "MacBridgeMac",
+    defaultLocalization: "en",
     platforms: [
         .macOS(.v15)
     ],
@@ -22,7 +23,11 @@ let package = Package(
         .target(
             name: "MacBridgeCore",
             dependencies: ["TypedStreamUnarchiver"],
-            path: "Sources/MacBridgeCore"
+            path: "Sources/MacBridgeCore",
+            resources: [
+                .copy("Resources/en.lproj"),
+                .copy("Resources/zh-Hans.lproj"),
+            ]
         ),
         .executableTarget(
             name: "MacBridgeAgent",

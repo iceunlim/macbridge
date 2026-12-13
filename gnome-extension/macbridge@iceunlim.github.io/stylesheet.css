@@ -1,0 +1,13 @@
+/* 菜单宽度跟开关标题走，不跟悬停提示走。 */
+.macbridge-menu {
+  min-width: 280px;
+  max-width: 280px;
+}
+
+.macbridge-hint {
+  max-width: 256px;
+}
+
+.macbridge-dim {
+  opacity: 0.48;
+}

@@ -1,5 +1,6 @@
 {
   "uuid": "macbridge@iceunlim.github.io",
+  "gettext-domain": "macbridge",
   "name": "MacBridge Clipboard & Status",
   "description": "Event-driven Wayland clipboard bridge and status indicator for MacBridge",
   "shell-version": [

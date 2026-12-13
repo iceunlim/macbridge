@@ -212,11 +212,11 @@ func smsSummary(sms *protocol.SMSReceived) (summary string, actions []string, ok
 		sender = sms.SenderHandle
 	}
 	if sender == "" {
-		sender = Tr("Unknown Number", "未知号码")
+		sender = T("linux.notify.unknown_number")
 	}
-	summary = Trf("SMS · %s", "短信 · %s", sender)
+	summary = Tf("linux.notify.sms", sender)
 	if sms.OTPCode != "" {
-		actions = []string{"copy_otp", Trf("Copy OTP (%s)", "复制验证码 (%s)", sms.OTPCode)}
+		actions = []string{"copy_otp", Tf("linux.notify.copy_otp", sms.OTPCode)}
 	}
 	return summary, actions, true
 }
@@ -231,14 +231,14 @@ func callCaller(ev *protocol.CallEvent) string {
 	if ev.CallerHandle != "" {
 		return ev.CallerHandle
 	}
-	return Tr("Unknown Caller", "未知来电")
+	return T("linux.notify.unknown_caller")
 }
 
 func callServiceLabel(ev *protocol.CallEvent) string {
 	if ev != nil && ev.Service == "facetime" {
-		return Tr("FaceTime Call", "FaceTime 来电")
+		return T("linux.notify.facetime")
 	}
-	return Tr("Incoming Call", "iPhone 来电")
+	return T("linux.notify.incoming")
 }
 
 // NotifySMS 将短信渲染为 GNOME 原生通知，包含可选的「复制验证码」交互按钮。
@@ -247,7 +247,7 @@ func (n *Notifier) NotifySMS(sms *protocol.SMSReceived) {
 	if !ok {
 		return
 	}
-	id, err := n.SendRaw(Tr("Messages", "iPhone 信息"), 0, "mail-message-new-symbolic", summary, sms.Body, actions, 1, -1)
+	id, err := n.SendRaw(T("linux.notify.messages"), 0, "mail-message-new-symbolic", summary, sms.Body, actions, 1, -1)
 	if err != nil {
 		n.logger.Warn("send sms notification failed", "err", err)
 		return
@@ -268,12 +268,12 @@ func (n *Notifier) NotifyCall(ev *protocol.CallEvent) {
 	switch ev.State {
 	case "missed":
 		n.stopRing(ev.CallID)
-		if _, err := n.SendRaw(Tr("Phone", "iPhone 电话"), 0, "call-missed-symbolic", Tr("Missed Call", "未接来电"), caller, nil, 1, -1); err != nil {
+		if _, err := n.SendRaw(T("linux.notify.phone"), 0, "call-missed-symbolic", T("linux.notify.missed"), caller, nil, 1, -1); err != nil {
 			n.logger.Warn("send missed call notification failed", "err", err)
 		}
 	case "ringing":
 		n.stopRing(ev.CallID)
-		id, err := n.SendRaw(Tr("Phone", "iPhone 电话"), 0, "call-start-symbolic", callServiceLabel(ev), caller, nil, 2, int32(n.ringDuration()/time.Millisecond))
+		id, err := n.SendRaw(T("linux.notify.phone"), 0, "call-start-symbolic", callServiceLabel(ev), caller, nil, 2, int32(n.ringDuration()/time.Millisecond))
 		if err != nil {
 			n.logger.Warn("send ringing notification failed", "err", err)
 			return
@@ -281,6 +281,25 @@ func (n *Notifier) NotifyCall(ev *protocol.CallEvent) {
 		n.armRing(ev.CallID, id)
 	default:
 		return
+	}
+}
+
+// NotifyUpdate 在发现新版本时弹出 GNOME 桌面通知。
+func (n *Notifier) NotifyUpdate(version string) {
+	if version == "" {
+		return
+	}
+	if _, err := n.SendRaw(
+		"MacBridge",
+		0,
+		"software-update-available-symbolic",
+		Tf("linux.notify.update_title", version),
+		T("linux.notify.update_body"),
+		nil,
+		1,
+		-1,
+	); err != nil {
+		n.logger.Warn("send update notification failed", "err", err)
 	}
 }
 

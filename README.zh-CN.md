@@ -15,7 +15,7 @@ MacBridge 把一台常开的 Mac 当作苹果连续互通的桥。剪贴板、�
 - **中英界面。** 首选语言含 `zh` 时用中文，否则用英文。
 - **零信任中继。** 外侧 TLS 1.3，中继用 Ed25519 白名单，两端用临时 X25519 会话。中继看不到明文。
 
-Mac 菜单栏的暂停会停掉向外发送的剪贴板、短信和来电，并忽略对方发来的剪贴板。GNOME 顶栏的暂停只停双向剪贴板。
+Mac 为主开关、Linux 为从开关：Mac 关闭某项同步会停止向所有 Linux 提供该项服务（Linux 菜单对应项显示「（Mac 已关闭）」并保留本机偏好）；某台 Linux 关闭某项只表示该台不参与，不影响其他设备。
 
 ## 架构
 
@@ -74,7 +74,7 @@ Docker Compose 和 systemd 都让中继只听宿主机的 `127.0.0.1:8443`。TLS
 | 偷换身份公钥 | 配对在带外钉死对端公钥（`macbridge1:`）。每次会话的 X25519 临时公钥都由这把长期密钥签名。两端打印同一个 6 位指纹（`NNN-NNN`），不一致就不要继续 |
 | 重放或乱序 | Nonce 为 4 个 0 字节加上 8 字节大端 `seq`。接收方只接受 `seq` 大于上次已接受的序号（`seq` 为 0 直接拒绝）。AAD 为 `macbridge-v1\|session_id\|方向\|seq` |
 | 单次会话密钥泄露 | 每次连接都重新做 X25519 ECDH。HKDF-SHA256（salt 为 session id）派生两把独立的 32 字节密钥，info 分别是 `macbridge-v1-mac-to-linux` 和 `macbridge-v1-linux-to-mac` |
-| 本机密钥泄露 | 种子不进 `config.json`。Mac 上是 `~/Library/Application Support/MacBridge/identity.key`（目录 `0700`，文件 `0600`）。Linux 上由 [go-keyring](https://github.com/zalando/go-keyring) 写入 Secret Service，服务名 `macbridge`。只有 Secret Service 不存在时才使用 `0600` 文件。服务在运行但拒绝写入时，不会改走明文文件 |
+| 本机密钥泄露 | 种子不进 `config.json`。Mac 上放在登录钥匙串，服务名 `com.iceunlim.macbridge.identity`，账户 `identity-seed`，不同步到 iCloud。旧的 `~/Library/Application Support/MacBridge/identity.key` 会在第一次启动时写入钥匙串后删除。Linux 上由 [go-keyring](https://github.com/zalando/go-keyring) 写入 Secret Service，服务名 `macbridge`。只有 Secret Service 不存在时才使用 `0600` 文件。服务在运行但拒绝写入时，不会改走明文文件 |
 
 `device_id` 为 `hex(SHA256(Ed25519 公钥)[:16])`。
 
@@ -267,7 +267,7 @@ systemctl --user enable --now macbridge-linux.service
 | `peer_pub` | 对端 Ed25519 公钥，标准 Base64 |
 | `ignored_apps` | 这些 Bundle 位于前台时，剪贴板不同步。省略该字段时使用上面这份默认列表 |
 | `max_clip_bytes` | 单条上限。默认 10485760。超出的条目直接跳过 |
-| `enable_clipboard` / `enable_sms` / `enable_calls` | 单独关闭某个模块。默认 `true`。 |
+| `enable_clipboard` / `enable_sms` / `enable_calls` | 只决定这一台设备。关掉一台，其他设备不变。默认 `true`。 |
 | `otp_keywords` | 省略或 `null`：只用内置关键词。给出数组时 **追加** 到内置关键词后面 |
 | `otp_patterns` | 用户正则。排在苹果验证码属性之后、内置规则之前。命中第一条即停止。有捕获组时取第 1 组，否则取整个匹配。编译失败的正则会被跳过 |
 | `otp_excluded_numbers` | 你不希望当成验证码的号码。默认空 |

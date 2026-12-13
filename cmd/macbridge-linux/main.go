@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -18,6 +19,9 @@ import (
 	"github.com/iceunlim/macbridge/internal/linux"
 	"github.com/iceunlim/macbridge/internal/protocol"
 )
+
+// version 由构建参数 -ldflags "-X main.version=..." 注入。
+var version = "0.2.0"
 
 func defaultConfigDir() string {
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
@@ -31,21 +35,30 @@ func configFilePath(dir string) string {
 	return filepath.Join(dir, "config.json")
 }
 
-func saveAutoCopy(path string, enabled bool) {
+func validRelayURL(raw string) bool {
+	return (strings.HasPrefix(raw, "wss://") || strings.HasPrefix(raw, "ws://")) && strings.HasSuffix(raw, "/ws")
+}
+
+// updateClientConfig 串行读写本机 config.json，防止并发修改覆盖中继地址或从开关。
+var clientConfigMu sync.Mutex
+
+func updateClientConfig(path string, edit func(*linux.ClientConfig)) error {
+	clientConfigMu.Lock()
+	defer clientConfigMu.Unlock()
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return
+		return err
 	}
 	var cfg linux.ClientConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return
+		return err
 	}
-	cfg.AutoCopyOTP = enabled
+	edit(&cfg)
 	encoded, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
-	_ = os.WriteFile(path, append(encoded, '\n'), 0o600)
+	return os.WriteFile(path, append(encoded, '\n'), 0o600)
 }
 
 func main() {
@@ -64,6 +77,10 @@ func main() {
 		runPair(cfgDir, os.Args[2:], logger)
 	case "run":
 		runDaemon(cfgDir, os.Args[2:], logger)
+	case "update":
+		runUpdate(os.Args[2:], logger)
+	case "version":
+		fmt.Printf("macbridge-linux %s\n", version)
 	case "test-notify":
 		runTestNotify(logger)
 	default:
@@ -73,20 +90,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(linux.Tr(`Usage: macbridge-linux <command> [options]
-
-Commands:
-  init         Generate or display this Fedora device's Ed25519 identity key
-  pair         Pair with MacBook using a pairing code or explicit flags
-  run          Start the background daemon (WSS E2EE + D-Bus + GNOME IPC)
-  test-notify  Send a native GNOME test notification with an action button`,
-		`用法: macbridge-linux <command> [options]
-
-命令:
-  init         生成或显示本机 Fedora 的 Ed25519 身份密钥
-  pair         使用配对串或显式参数与 MacBook 配对
-  run          启动后台守护进程（WSS 端到端加密 + D-Bus + GNOME IPC）
-  test-notify  发送一条带操作按钮的 GNOME 原生测试通知`))
+	fmt.Println(linux.T("linux.cli.usage"))
 }
 
 func runInit(cfgDir string, logger *slog.Logger) {
@@ -97,15 +101,9 @@ func runInit(cfgDir string, logger *slog.Logger) {
 		os.Exit(1)
 	}
 	if created {
-		fmt.Println(linux.Tr(
-			"Generated a new Fedora Ed25519 identity key (private key stored securely).",
-			"已生成新的 Fedora Ed25519 身份密钥（私钥已安全保存）。",
-		))
+		fmt.Println(linux.T("linux.cli.init_created"))
 	} else {
-		fmt.Println(linux.Tr(
-			"Loaded the existing Fedora Ed25519 identity key.",
-			"已加载现有 Fedora Ed25519 身份密钥。",
-		))
+		fmt.Println(linux.T("linux.cli.init_loaded"))
 	}
 	fmt.Printf("Device ID : %s\n", id.DeviceID())
 	fmt.Printf("Public Key: %s\n", id.PublicBase64())
@@ -144,10 +142,7 @@ func runPair(cfgDir string, args []string, logger *slog.Logger) {
 		}
 	} else {
 		if *relayURL == "" || *peerPub == "" {
-			fmt.Fprintln(os.Stderr, linux.Tr(
-				"Provide --code, or both --relay and --peer-pub.",
-				"请提供 --code，或同时提供 --relay 与 --peer-pub。",
-			))
+			fmt.Fprintln(os.Stderr, linux.T("linux.cli.need_pair_args"))
 			os.Exit(1)
 		}
 		cfg = linux.ClientConfig{
@@ -181,10 +176,10 @@ func runPair(cfgDir string, args []string, logger *slog.Logger) {
 		PeerPubB64: id.PublicBase64(),
 	})
 
-	fmt.Println(linux.Trf("Pairing config written: %s", "配对配置已写入: %s", configFilePath(cfgDir)))
-	fmt.Println(linux.Trf("Pairing fingerprint: %s", "双端安全核对指纹: %s", fp))
-	fmt.Println(linux.Trf("Fedora public key (for Relay and Mac): %s", "本机 Fedora Public Key (填入 Relay 与 Mac): %s", id.PublicBase64()))
-	fmt.Println(linux.Trf("Pairing string for Mac: %s", "发回 Mac 的配对串: %s", linuxBundle))
+	fmt.Println(linux.Tf("linux.cli.paired", configFilePath(cfgDir)))
+	fmt.Println(linux.Tf("linux.cli.fingerprint", fp))
+	fmt.Println(linux.Tf("linux.cli.public_key", id.PublicBase64()))
+	fmt.Println(linux.Tf("linux.cli.pair_string", linuxBundle))
 }
 
 func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
@@ -209,21 +204,60 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 	}
 	var maxClipN atomic.Int64
 	maxClipN.Store(int64(maxClip))
-	var clipEnabled atomic.Bool
-	clipEnabled.Store(true)
-	var autoCopy atomic.Bool
-	autoCopy.Store(cfg.AutoCopyOTP)
-	settingsHub := &linux.SettingsHub{}
-	settingsPath := filepath.Join(cfgDir, "shared-settings.json")
-	settingsHub.Load(settingsPath)
-	applyShared := func(settings protocol.SharedSettings) {
-		clipEnabled.Store(settings.EnableClipboard)
-		if settings.MaxClipBytes > 0 {
-			maxClipN.Store(int64(settings.MaxClipBytes))
-		}
+	var relayMu sync.RWMutex
+	relayURL := cfg.RelayURL
+	getRelayURL := func() string {
+		relayMu.RLock()
+		defer relayMu.RUnlock()
+		return relayURL
 	}
-	if settings, ok := settingsHub.Current(); ok {
-		applyShared(settings)
+	setRelayURL := func(u string) {
+		relayMu.Lock()
+		relayURL = u
+		relayMu.Unlock()
+	}
+
+	var clipEnabled atomic.Bool
+	var smsEnabled atomic.Bool
+	var callsEnabled atomic.Bool
+	var focusEnabled atomic.Bool
+	var autoCopy atomic.Bool
+	var autoCheckUpdates atomic.Bool
+	clipEnabled.Store(cfg.ClipboardSyncEnabled())
+	smsEnabled.Store(cfg.SMSSyncEnabled())
+	callsEnabled.Store(cfg.CallsSyncEnabled())
+	focusEnabled.Store(cfg.FocusSyncEnabled())
+	autoCopy.Store(cfg.AutoCopyOTP)
+	autoCheckUpdates.Store(cfg.AutoCheckUpdatesEnabled())
+
+	var macFocusOn atomic.Bool
+	var macFocusKnown atomic.Bool
+	var rulesWaiting atomic.Bool
+	settingsHub := &linux.SettingsHub{}
+	updater := linux.NewUpdater(version)
+	var updateMu sync.Mutex
+	updateStatus := linux.UpdateStatus{
+		CurrentVersion: version,
+		State:          "idle",
+	}
+	var latestUpdateInfo *linux.UpdateInfo
+	var notifiedUpdateVersion string
+
+	effectiveClip := func() bool {
+		mClip, _, _, _ := settingsHub.MasterAllows()
+		return clipEnabled.Load() && mClip
+	}
+	effectiveSMS := func() bool {
+		_, mSMS, _, _ := settingsHub.MasterAllows()
+		return smsEnabled.Load() && mSMS
+	}
+	effectiveCalls := func() bool {
+		_, _, mCalls, _ := settingsHub.MasterAllows()
+		return callsEnabled.Load() && mCalls
+	}
+	effectiveFocus := func() bool {
+		_, _, _, mFocus := settingsHub.MasterAllows()
+		return focusEnabled.Load() && mFocus
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -237,12 +271,25 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 	}
 
 	guard := linux.NewClipboardGuard(3 * time.Second)
-	var paused atomic.Bool
 	var lastConnected atomic.Bool
 	var lastPeerOnline atomic.Bool
 
 	var ipc *linux.IPCServer
 	var client *linux.BridgeClient
+	var focus *linux.FocusSync
+
+	reconcileFocus := func() {
+		if focus == nil {
+			return
+		}
+		if effectiveFocus() {
+			if macFocusKnown.Load() {
+				focus.HandleMac(ctx, macFocusOn.Load())
+			}
+		} else {
+			focus.HandleMac(ctx, false)
+		}
+	}
 
 	broadcastStatus := func() {
 		if ipc != nil {
@@ -250,7 +297,6 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 				Type:       "status",
 				Connected:  lastConnected.Load(),
 				PeerOnline: lastPeerOnline.Load(),
-				Paused:     paused.Load(),
 			})
 		}
 	}
@@ -258,26 +304,73 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 		if ipc == nil {
 			return
 		}
-		settings, ok := settingsHub.Current()
-		if !ok {
+		clip := clipEnabled.Load()
+		sms := smsEnabled.Load()
+		calls := callsEnabled.Load()
+		follow := focusEnabled.Load()
+		auto := autoCopy.Load()
+		autoCheck := autoCheckUpdates.Load()
+		msg := linux.IPCMessage{
+			Type:             "config",
+			RelayURL:         getRelayURL(),
+			SyncClipboard:    &clip,
+			SyncSMS:          &sms,
+			SyncCalls:        &calls,
+			SyncFocus:        &follow,
+			AutoCopyOTP:      &auto,
+			AutoCheckUpdates: &autoCheck,
+		}
+		if settings, ok := settingsHub.Current(); ok {
+			msg.Settings = &settings
+		}
+		ipc.Broadcast(msg)
+	}
+	broadcastUpdate := func() {
+		if ipc == nil {
 			return
 		}
-		auto := autoCopy.Load()
+		updateMu.Lock()
+		st := updateStatus
+		updateMu.Unlock()
 		ipc.Broadcast(linux.IPCMessage{
-			Type:        "config",
-			RelayURL:    cfg.RelayURL,
-			AutoCopyOTP: &auto,
-			Settings:    &settings,
+			Type:   "update_status",
+			Update: &st,
 		})
 	}
-	sendSettings := func(settings protocol.SharedSettings) {
+	reportRules := func(ok bool, errCode string) {
+		if ipc == nil {
+			return
+		}
+		flag := ok
+		ipc.Broadcast(linux.IPCMessage{
+			Type:       "rules_result",
+			RulesOK:    &flag,
+			RulesError: errCode,
+		})
+	}
+	requestRulesPut := func(settings protocol.SharedSettings) {
+		if client == nil {
+			reportRules(false, "mac_offline")
+			return
+		}
+		rulesWaiting.Store(true)
+		err := client.SendPayload(&protocol.Payload{
+			Type:      protocol.MsgTypeRulesPut,
+			Timestamp: time.Now().Unix(),
+			Settings:  &settings,
+		})
+		if err != nil {
+			rulesWaiting.Store(false)
+			reportRules(false, "mac_offline")
+		}
+	}
+	requestRulesGet := func() {
 		if client == nil {
 			return
 		}
 		_ = client.SendPayload(&protocol.Payload{
-			Type:      protocol.MsgTypeSettingsUpdate,
+			Type:      protocol.MsgTypeRulesGet,
 			Timestamp: time.Now().Unix(),
-			Settings:  &settings,
 		})
 	}
 
@@ -295,7 +388,7 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 				DataB64: base64.StdEncoding.EncodeToString(rawBytes),
 			})
 		}
-		if !share || paused.Load() || !clipEnabled.Load() || client == nil {
+		if !share || !effectiveClip() || client == nil {
 			return
 		}
 		_ = client.SendPayload(&protocol.Payload{
@@ -316,37 +409,175 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 	})
 	notifier.Start(ctx)
 
+	triggerUpdateCheck := func(notifyIfNew bool) {
+		updateMu.Lock()
+		if updateStatus.State == "checking" || updateStatus.State == "downloading" || updateStatus.State == "installing" {
+			updateMu.Unlock()
+			return
+		}
+		updateStatus.State = "checking"
+		updateStatus.Error = ""
+		updateMu.Unlock()
+		broadcastUpdate()
+
+		go func() {
+			checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			info, err := updater.Check(checkCtx)
+			now := time.Now().Unix()
+
+			var notifyVer string
+			updateMu.Lock()
+			updateStatus.LastCheck = now
+			if err != nil {
+				updateStatus.State = "failed"
+				updateStatus.Error = err.Error()
+			} else if info.Available {
+				copyInfo := info
+				latestUpdateInfo = &copyInfo
+				updateStatus.State = "available"
+				updateStatus.LatestVersion = info.LatestVersion
+				updateStatus.PageURL = info.PageURL
+				updateStatus.Error = ""
+				if notifyIfNew && notifiedUpdateVersion != info.LatestVersion {
+					notifiedUpdateVersion = info.LatestVersion
+					notifyVer = info.LatestVersion
+				}
+			} else {
+				latestUpdateInfo = nil
+				updateStatus.State = "up_to_date"
+				updateStatus.LatestVersion = info.LatestVersion
+				updateStatus.PageURL = info.PageURL
+				updateStatus.Error = ""
+			}
+			updateMu.Unlock()
+			broadcastUpdate()
+			if notifyVer != "" {
+				notifier.NotifyUpdate(notifyVer)
+			}
+		}()
+	}
+
+	triggerUpdateInstall := func() {
+		updateMu.Lock()
+		if updateStatus.State == "downloading" || updateStatus.State == "installing" || latestUpdateInfo == nil {
+			updateMu.Unlock()
+			return
+		}
+		info := *latestUpdateInfo
+		updateStatus.State = "downloading"
+		updateStatus.Error = ""
+		updateMu.Unlock()
+		broadcastUpdate()
+
+		go func() {
+			installCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			defer cancel()
+			updateMu.Lock()
+			updateStatus.State = "installing"
+			updateMu.Unlock()
+			broadcastUpdate()
+
+			res, err := updater.Install(installCtx, info)
+			if err != nil {
+				updateMu.Lock()
+				updateStatus.State = "failed"
+				updateStatus.Error = err.Error()
+				updateMu.Unlock()
+				broadcastUpdate()
+				return
+			}
+			updateMu.Lock()
+			updateStatus.State = "installed"
+			updateStatus.CurrentVersion = res.Version
+			updateStatus.LatestVersion = res.Version
+			updateStatus.NeedsLogout = res.NeedsLogout
+			updateStatus.Error = ""
+			updateMu.Unlock()
+			broadcastUpdate()
+
+			// 等前端收到完成状态后再重启守护进程。
+			time.Sleep(350 * time.Millisecond)
+			if err := linux.RestartUserService(context.Background()); err != nil {
+				logger.Warn("restart macbridge-linux.service after update failed", "err", err)
+			}
+		}()
+	}
+
 	ipc = linux.NewIPCServer(*sockPath, logger, func(msg linux.IPCMessage) {
 		switch msg.Type {
 		case "control":
-			if msg.Action == "toggle_pause" {
-				next := !paused.Load()
-				paused.Store(next)
-				logger.Info("clipboard sync pause toggled", "paused", next)
-				broadcastStatus()
-			}
 			if msg.Action == "get_config" {
 				broadcastConfig()
 			}
+			if msg.Action == "get_rules" {
+				broadcastConfig()
+				broadcastUpdate()
+				requestRulesGet()
+			}
+			if msg.Action == "check_update" {
+				triggerUpdateCheck(false)
+			}
+			if msg.Action == "install_update" {
+				triggerUpdateInstall()
+			}
 		case "config_update":
 			changed := false
+			if msg.RelayURL != "" && validRelayURL(msg.RelayURL) {
+				nextURL := msg.RelayURL
+				if err := updateClientConfig(*cfgPath, func(c *linux.ClientConfig) { c.RelayURL = nextURL }); err == nil {
+					setRelayURL(nextURL)
+					if client != nil {
+						client.UpdateRelayURL(nextURL)
+					}
+					changed = true
+				}
+			}
+			if msg.SyncClipboard != nil {
+				v := *msg.SyncClipboard
+				clipEnabled.Store(v)
+				_ = updateClientConfig(*cfgPath, func(c *linux.ClientConfig) { c.SyncClipboard = &v })
+				changed = true
+			}
+			if msg.SyncSMS != nil {
+				v := *msg.SyncSMS
+				smsEnabled.Store(v)
+				_ = updateClientConfig(*cfgPath, func(c *linux.ClientConfig) { c.SyncSMS = &v })
+				changed = true
+			}
+			if msg.SyncCalls != nil {
+				v := *msg.SyncCalls
+				callsEnabled.Store(v)
+				_ = updateClientConfig(*cfgPath, func(c *linux.ClientConfig) { c.SyncCalls = &v })
+				changed = true
+			}
+			if msg.SyncFocus != nil {
+				v := *msg.SyncFocus
+				focusEnabled.Store(v)
+				_ = updateClientConfig(*cfgPath, func(c *linux.ClientConfig) { c.SyncFocus = &v })
+				reconcileFocus()
+				changed = true
+			}
 			if msg.AutoCopyOTP != nil {
-				autoCopy.Store(*msg.AutoCopyOTP)
-				saveAutoCopy(*cfgPath, *msg.AutoCopyOTP)
+				v := *msg.AutoCopyOTP
+				autoCopy.Store(v)
+				_ = updateClientConfig(*cfgPath, func(c *linux.ClientConfig) { c.AutoCopyOTP = v })
+				changed = true
+			}
+			if msg.AutoCheckUpdates != nil {
+				v := *msg.AutoCheckUpdates
+				autoCheckUpdates.Store(v)
+				_ = updateClientConfig(*cfgPath, func(c *linux.ClientConfig) { c.AutoCheckUpdates = &v })
 				changed = true
 			}
 			if msg.Settings != nil {
-				settingsHub.OnLocal(*msg.Settings)
-				settingsHub.Save(settingsPath)
-				sendSettings(*msg.Settings)
-				applyShared(*msg.Settings)
-				changed = true
+				requestRulesPut(*msg.Settings)
 			}
 			if changed {
 				broadcastConfig()
 			}
 		case "clip_changed":
-			if paused.Load() || !clipEnabled.Load() || client == nil {
+			if !effectiveClip() || client == nil {
 				return
 			}
 			var rawBytes []byte
@@ -401,11 +632,35 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 		}
 	})
 
-	focus := linux.NewFocusSync(filepath.Join(cfgDir, "focus-latch.json"), logger)
+	focus = linux.NewFocusSync(filepath.Join(cfgDir, "focus-latch.json"), logger)
 	broadcastConfig()
+	broadcastUpdate()
 	go func() {
 		if err := focus.Run(ctx); err != nil && ctx.Err() == nil {
 			logger.Warn("gnome do not disturb watch stopped", "err", err)
+		}
+	}()
+	// 启动后延迟 30 秒检查更新，之后每 24 小时检查一次。
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(30 * time.Second):
+		}
+		if autoCheckUpdates.Load() {
+			triggerUpdateCheck(true)
+		}
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if autoCheckUpdates.Load() {
+					triggerUpdateCheck(true)
+				}
+			}
 		}
 	}()
 
@@ -414,33 +669,35 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 		case protocol.MsgTypeDoNotDisturb:
 			if p.DND != nil {
 				logger.Info("dnd state from Mac", "enabled", p.DND.Enabled)
-				focus.HandleMac(ctx, p.DND.Enabled)
+				macFocusOn.Store(p.DND.Enabled)
+				macFocusKnown.Store(true)
+				if effectiveFocus() {
+					focus.HandleMac(ctx, p.DND.Enabled)
+				}
 			}
 			return
-		case protocol.MsgTypeSettingsSync:
+		case protocol.MsgTypeRulesState:
 			if p.Settings == nil {
 				return
 			}
-			apply, sendLocal := settingsHub.OnMac(*p.Settings)
-			if sendLocal {
-				if pending, ok := settingsHub.Pending(); ok {
-					sendSettings(pending)
-				}
+			updated := settingsHub.ApplyMaster(*p.Settings)
+			if updated.MaxClipBytes > 0 {
+				maxClipN.Store(int64(updated.MaxClipBytes))
 			}
-			if apply {
-				applyShared(*p.Settings)
-				settingsHub.Save(settingsPath)
-				broadcastConfig()
-				logger.Info("applied settings from Mac", "clipboard", p.Settings.EnableClipboard, "patterns", len(p.Settings.OTPPatterns))
+			reconcileFocus()
+			broadcastConfig()
+			if rulesWaiting.CompareAndSwap(true, false) {
+				reportRules(true, "")
 			}
+			logger.Info("applied rules from Mac", "patterns", len(updated.OTPPatterns))
 			return
 		case protocol.MsgTypeClipboard:
 			origin := ""
 			if p.Clipboard != nil {
 				origin = p.Clipboard.OriginDeviceID
 			}
-			if paused.Load() || !clipEnabled.Load() || p.Clipboard == nil || origin == id.DeviceID() {
-				logger.Debug("ignored clipboard", "paused", paused.Load(), "enabled", clipEnabled.Load(), "origin", origin)
+			if !effectiveClip() || p.Clipboard == nil || origin == id.DeviceID() {
+				logger.Debug("ignored clipboard", "enabled", effectiveClip(), "origin", origin)
 				return
 			}
 			var rawBytes []byte
@@ -467,7 +724,7 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 			logger.Info("applied clipboard from Mac", "mime", p.Clipboard.MIME, "bytes", len(rawBytes))
 
 		case protocol.MsgTypeSMS:
-			if p.SMS != nil {
+			if p.SMS != nil && effectiveSMS() {
 				logger.Info("received sms", "id", p.SMS.MessageID)
 				notifier.NotifySMS(p.SMS)
 				if code := linux.ShouldAutoCopyOTP(autoCopy.Load(), p.SMS); code != "" {
@@ -475,7 +732,7 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 				}
 			}
 		case protocol.MsgTypeCall:
-			if p.Call != nil {
+			if p.Call != nil && effectiveCalls() {
 				logger.Info("received call", "id", p.Call.CallID, "state", p.Call.State)
 				notifier.NotifyCall(p.Call)
 			}
@@ -484,8 +741,6 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 		lastConnected.Store(connected)
 		lastPeerOnline.Store(peerOnline)
 		broadcastStatus()
-		// 对端在线只说明中继看见了 Mac，端到端会话还没建立。
-		// 待提交的本地修改等 Mac 的 settings_sync 到达后再回推。
 	})
 	if err != nil {
 		logger.Error("init bridge client failed", "err", err)
@@ -503,6 +758,42 @@ func runDaemon(cfgDir string, args []string, logger *slog.Logger) {
 	logger.Info("macbridge-linux daemon stopped")
 }
 
+func runUpdate(args []string, logger *slog.Logger) {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	checkOnly := fs.Bool("check", false, "only check for updates without installing")
+	_ = fs.Parse(args)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	u := linux.NewUpdater(version)
+	fmt.Println(linux.Tf("linux.cli.update_checking", version))
+	info, err := u.Check(ctx)
+	if err != nil {
+		logger.Error("check update failed", "err", err)
+		os.Exit(1)
+	}
+	if !info.Available {
+		fmt.Println(linux.Tf("linux.cli.update_uptodate", version))
+		return
+	}
+	fmt.Println(linux.Tf("linux.cli.update_available", info.LatestVersion, info.CurrentVersion, info.PageURL))
+	if *checkOnly {
+		return
+	}
+	fmt.Println(linux.Tf("linux.cli.update_installing", info.LatestVersion))
+	res, err := u.Install(ctx, info)
+	if err != nil {
+		logger.Error("install update failed", "err", err)
+		os.Exit(1)
+	}
+	if err := linux.RestartUserService(ctx); err != nil {
+		fmt.Println(linux.Tf("linux.cli.update_done_no_restart", res.Version))
+		return
+	}
+	fmt.Println(linux.Tf("linux.cli.update_done", res.Version))
+}
+
 func runTestNotify(logger *slog.Logger) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -512,12 +803,9 @@ func runTestNotify(logger *slog.Logger) {
 		"MacBridge",
 		0,
 		"phone-symbolic",
-		linux.Tr("MacBridge test notification", "MacBridge 测试通知"),
-		linux.Tr(
-			"Native GNOME notification from MacBridge (OTP 123456)",
-			"来自 MacBridge 的 GNOME 原生通知（验证码 123456）",
-		),
-		[]string{"copy_otp", linux.Trf("Copy OTP (%s)", "复制验证码 (%s)", "123456")},
+		linux.T("linux.cli.test_title"),
+		linux.T("linux.cli.test_body"),
+		[]string{"copy_otp", linux.Tf("linux.notify.copy_otp", "123456")},
 		1,
 		5000,
 	)
@@ -525,5 +813,5 @@ func runTestNotify(logger *slog.Logger) {
 		logger.Error("test notification failed", "err", err)
 		os.Exit(1)
 	}
-	fmt.Println(linux.Trf("Native GNOME notification sent (id=%d)", "原生 GNOME 通知发送成功 (id=%d)", id))
+	fmt.Println(linux.Tf("linux.cli.test_sent", id))
 }

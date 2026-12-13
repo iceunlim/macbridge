@@ -29,6 +29,8 @@ BIN_PATH="$(swift build "${build_args[@]}" --show-bin-path)/MacBridgeAgent"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/MacBridgeAgent"
+cp -R "$ROOT_DIR/Sources/MacBridgeCore/Resources/"*.lproj "$APP_DIR/Contents/Resources/"
+cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -39,6 +41,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>MacBridgeAgent</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.iceunlim.macbridge.agent</string>
     <key>CFBundleInfoDictionaryVersion</key>

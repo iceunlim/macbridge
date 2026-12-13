@@ -103,6 +103,12 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Compile GNOME translations
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gettext
+          bash gnome-extension/scripts/compile-translations.sh
+
       - name: Package Linux client
         env:
           VERSION: ${{ needs.plan.outputs.version }}
@@ -111,10 +117,12 @@ jobs:
           set -euo pipefail
           stage="$(mktemp -d)"
           CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" \
-            go build -trimpath -ldflags='-s -w' -o "$stage/macbridge-linux" ./cmd/macbridge-linux
+            go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "$stage/macbridge-linux" ./cmd/macbridge-linux
           cp deploy/macbridge-linux.service "$stage/macbridge-linux.service"
-          mkdir -p "$stage/gnome-extension"
+          mkdir -p "$stage/gnome-extension/macbridge@iceunlim.github.io/locale"
           cp -R gnome-extension/macbridge@iceunlim.github.io "$stage/gnome-extension/"
+          cp -R gnome-extension/macbridge@iceunlim.github.io/locale/. \
+            "$stage/gnome-extension/macbridge@iceunlim.github.io/locale/"
           mkdir -p dist
           tar -C "$stage" -czf "dist/macbridge-linux_${VERSION}_linux_${GOARCH}.tar.gz" .
           rm -rf "$stage"

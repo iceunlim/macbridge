@@ -9,21 +9,24 @@ import Testing
     #expect(L10n.moduleLine(.clipboard, enabled: false, health: nil, paused: false, language: .zh) == "剪贴板：已关闭")
     #expect(L10n.moduleLine(.calls, enabled: true, health: .standby("Full Disk Access is required"), paused: false, language: .en) == "Calls: Standby: Full Disk Access is required")
     #expect(L10n.moduleLine(.calls, enabled: true, health: .standby("未授予完全磁盘访问权限"), paused: false, language: .zh) == "来电：待机：未授予完全磁盘访问权限")
-    #expect(L10n.fullDiskAccessRequired(language: .zh) == "未授予完全磁盘访问权限")
-    #expect(L10n.fullDiskAccessRequired(language: .en) == "Full Disk Access is required")
-    #expect(L10n.quit(language: .zh) == "退出 MacBridge")
-    #expect(L10n.quit(language: .en) == "Quit MacBridge")
-    #expect(L10n.connectionE2EE(language: .en) == "Status: Connected to Fedora (E2EE)")
-    #expect(L10n.pauseMenuTitle(paused: false, clipboard: true, sms: true, calls: false, language: .zh) == "一键暂停同步（剪贴板与短信转发）")
-    #expect(L10n.requestContacts(language: .en) == "Request Contacts Access")
+    #expect(L10n.text("error.fda", language: .zh) == "未授予完全磁盘访问权限")
+    #expect(L10n.text("error.fda", language: .en) == "Full Disk Access is required")
+    #expect(L10n.text("menu.quit", language: .zh) == "退出 MacBridge")
+    #expect(L10n.text("menu.quit", language: .en) == "Quit MacBridge")
+    #expect(L10n.text("status.waiting_short", language: .zh) == "等待 Linux")
+    #expect(L10n.text("status.waiting_short", language: .en) == "Waiting for Linux")
+    #expect(L10n.text("menu.sync_focus", language: .zh) == "同步勿扰")
+    #expect(L10n.text("menu.sync_focus", language: .en) == "Sync Do Not Disturb")
+    #expect(L10n.text("menu.sync_clipboard", language: .en) == "Sync Clipboard")
+    #expect(RelayEndpoint.healthURL(from: "wss://macbridge.example:9999/ws")?.absoluteString == "https://macbridge.example:9999/healthz")
 }
 
 @Test func testingOverrideSwitchesMenuLanguage() {
     defer { L10n.setLanguageForTesting(nil) }
     L10n.setLanguageForTesting(.en)
     #expect(L10n.moduleLine(.sms, enabled: true, health: .active, paused: false) == "SMS: Active")
-    #expect(L10n.connectionE2EE() == "Status: Connected to Fedora (E2EE)")
+    #expect(L10n.text("status.connected") == "Connected")
     L10n.setLanguageForTesting(.zh)
     #expect(L10n.moduleLine(.sms, enabled: true, health: .active, paused: false) == "短信：活跃")
-    #expect(L10n.connectionE2EE() == "状态：已连接 Fedora (E2EE)")
+    #expect(L10n.text("status.connected") == "已连接")
 }

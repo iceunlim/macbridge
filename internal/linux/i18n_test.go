@@ -2,6 +2,17 @@ package linux
 
 import "testing"
 
+func TestCatalogKeyUsesLocale(t *testing.T) {
+	t.Cleanup(setLocaleOverride("zh_CN.UTF-8"))
+	if got := T("linux.cli.init_loaded"); got != "已加载现有 Fedora Ed25519 身份密钥。" {
+		t.Fatalf("zh catalog = %q", got)
+	}
+	t.Cleanup(setLocaleOverride("en_US.UTF-8"))
+	if got := T("linux.cli.init_loaded"); got != "Loaded the existing Fedora Ed25519 identity key." {
+		t.Fatalf("en catalog = %q", got)
+	}
+}
+
 func TestLocaleOverrideSelectsChineseOnlyWhenTagContainsZh(t *testing.T) {
 	t.Cleanup(setLocaleOverride("ZH_CN.UTF-8"))
 	if !useChinese() {

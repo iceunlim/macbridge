@@ -17,13 +17,39 @@ import (
 	"github.com/iceunlim/macbridge/internal/protocol"
 )
 
-// ClientConfig 保存 Fedora 守护进程持久化配置（不含私钥，私钥存 GNOME Keyring）。
+// ClientConfig 保存 Linux 守护进程持久化配置（不含私钥，私钥存 GNOME Keyring）。
+// Sync* 为 nil 时默认开启；每个开关只决定本台 Linux 是否参与对应同步。
 type ClientConfig struct {
-	RelayURL     string `json:"relay_url"`
-	PairID       string `json:"pair_id"`
-	PeerPubB64   string `json:"peer_pub"`
-	AutoCopyOTP  bool   `json:"auto_copy_otp"`
-	MaxClipBytes int    `json:"max_clip_bytes,omitempty"`
+	RelayURL         string `json:"relay_url"`
+	PairID           string `json:"pair_id"`
+	PeerPubB64       string `json:"peer_pub"`
+	AutoCopyOTP      bool   `json:"auto_copy_otp"`
+	MaxClipBytes     int    `json:"max_clip_bytes,omitempty"`
+	SyncClipboard    *bool  `json:"sync_clipboard,omitempty"`
+	SyncSMS          *bool  `json:"sync_sms,omitempty"`
+	SyncCalls        *bool  `json:"sync_calls,omitempty"`
+	SyncFocus        *bool  `json:"sync_focus,omitempty"`
+	AutoCheckUpdates *bool  `json:"auto_check_updates,omitempty"`
+}
+
+func (c ClientConfig) AutoCheckUpdatesEnabled() bool {
+	return c.AutoCheckUpdates == nil || *c.AutoCheckUpdates
+}
+
+func (c ClientConfig) ClipboardSyncEnabled() bool {
+	return c.SyncClipboard == nil || *c.SyncClipboard
+}
+
+func (c ClientConfig) SMSSyncEnabled() bool {
+	return c.SyncSMS == nil || *c.SyncSMS
+}
+
+func (c ClientConfig) CallsSyncEnabled() bool {
+	return c.SyncCalls == nil || *c.SyncCalls
+}
+
+func (c ClientConfig) FocusSyncEnabled() bool {
+	return c.SyncFocus == nil || *c.SyncFocus
 }
 
 // BridgeClient 管理 Fedora 端到公网 Relay 的 WSS 连接与端到端加密会话。
@@ -94,9 +120,26 @@ func (c *BridgeClient) Run(ctx context.Context) {
 	}
 }
 
+// UpdateRelayURL 改中继地址并断开当前连接，让重连循环用新地址继续。身份密钥不变。
+func (c *BridgeClient) UpdateRelayURL(url string) {
+	c.mu.Lock()
+	c.cfg.RelayURL = url
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close(websocket.StatusGoingAway, "relay changed")
+	}
+}
+
+func (c *BridgeClient) currentRelayURL() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cfg.RelayURL
+}
+
 func (c *BridgeClient) runOnce(ctx context.Context) error {
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	conn, _, err := websocket.Dial(dialCtx, c.cfg.RelayURL, nil)
+	conn, _, err := websocket.Dial(dialCtx, c.currentRelayURL(), nil)
 	cancel()
 	if err != nil {
 		return fmt.Errorf("dial relay: %w", err)
