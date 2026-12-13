@@ -7,6 +7,11 @@ import Testing
     #expect(ReleaseVersion.compare("0.1.9", "0.1.10") == -1)
     #expect(ReleaseVersion.compare("0.2.0", "0.2.0-rc.1") == 1)
     #expect(ReleaseVersion.compare("0.2.0-rc.1", "0.2.0") == -1)
+
+    #expect(ReleaseVersion.parseTag("mac-v0.5.2", prefix: "mac-v") == "0.5.2")
+    #expect(ReleaseVersion.parseTag("v0.5.1", prefix: "mac-v") == "0.5.1")
+    #expect(ReleaseVersion.parseTag("linux-v0.5.2", prefix: "mac-v") == nil)
+    #expect(ReleaseVersion.parseTag("relay-v0.5.2", prefix: "mac-v") == nil)
 }
 
 @Test func mapsMacAssetNamesAndParsesChecksums() {

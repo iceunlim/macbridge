@@ -22,7 +22,7 @@ import (
 )
 
 // version 由构建参数 -ldflags "-X main.version=..." 注入。
-var version = "0.5.1"
+var version = "0.5.0"
 
 func defaultConfigDir() string {
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {

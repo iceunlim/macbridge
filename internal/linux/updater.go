@@ -130,9 +130,27 @@ type githubAsset struct {
 	Digest             string `json:"digest"`
 }
 
-// Check 查询 GitHub Releases 最新正式版，返回是否有新版本及校验信息。
+// ParseReleaseTag 从 GitHub Release 标签提取对应组件的版本号。
+// 支持新的组件前缀（如 "linux-v0.5.2"）以及历史统一前缀（如 "v0.5.1"），拒绝其他组件前缀（如 "mac-v*"、"relay-v*"）。
+func ParseReleaseTag(tag, prefix string) (string, bool) {
+	t := strings.TrimSpace(tag)
+	if strings.HasPrefix(t, prefix) {
+		v := strings.TrimSpace(strings.TrimPrefix(t, prefix))
+		if len(v) > 0 && v[0] >= '0' && v[0] <= '9' {
+			return v, true
+		}
+		return "", false
+	}
+	if (strings.HasPrefix(t, "v") || strings.HasPrefix(t, "V")) && len(t) > 1 && t[1] >= '0' && t[1] <= '9' {
+		return strings.TrimSpace(t[1:]), true
+	}
+	return "", false
+}
+
+// Check 查询 GitHub Releases 中属于 Linux 客户端的最新正式版（linux-v*，兼容历史 v*），
+// 忽略仅发布 Mac 或中继的 Release。
 func (u *Updater) Check(ctx context.Context) (UpdateInfo, error) {
-	url := fmt.Sprintf("%s/repos/%s/releases/latest", u.apiBase(), u.repo())
+	url := fmt.Sprintf("%s/repos/%s/releases?per_page=30", u.apiBase(), u.repo())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return UpdateInfo{}, err
@@ -149,50 +167,68 @@ func (u *Updater) Check(ctx context.Context) (UpdateInfo, error) {
 		return UpdateInfo{}, fmt.Errorf("GitHub API HTTP %d", resp.StatusCode)
 	}
 
-	var rel githubRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&rel); err != nil {
-		return UpdateInfo{}, fmt.Errorf("decode release: %w", err)
+	var releases []githubRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&releases); err != nil {
+		return UpdateInfo{}, fmt.Errorf("decode releases: %w", err)
 	}
-	if rel.Draft || rel.Prerelease {
+
+	var bestRel *githubRelease
+	var bestVer string
+	var bestTarget *githubAsset
+	var bestSums *githubAsset
+
+	for i := range releases {
+		rel := &releases[i]
+		if rel.Draft || rel.Prerelease {
+			continue
+		}
+		ver, ok := ParseReleaseTag(rel.TagName, "linux-v")
+		if !ok {
+			continue
+		}
+		wantName := ExpectedLinuxAssetName(ver, u.arch())
+		var target, sums *githubAsset
+		for j := range rel.Assets {
+			switch rel.Assets[j].Name {
+			case wantName:
+				target = &rel.Assets[j]
+			case "SHA256SUMS":
+				sums = &rel.Assets[j]
+			}
+		}
+		if target == nil || target.BrowserDownloadURL == "" {
+			continue
+		}
+		if bestRel == nil || CompareVersions(ver, bestVer) > 0 {
+			bestRel = rel
+			bestVer = ver
+			bestTarget = target
+			bestSums = sums
+		}
+	}
+
+	if bestRel == nil {
 		return UpdateInfo{CurrentVersion: u.CurrentVersion, Available: false}, nil
-	}
-	latest := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v"), "V")
-	if latest == "" {
-		return UpdateInfo{}, errors.New("empty release version")
 	}
 
 	info := UpdateInfo{
 		CurrentVersion: u.CurrentVersion,
-		LatestVersion:  latest,
-		Available:      CompareVersions(latest, u.CurrentVersion) > 0,
-		PageURL:        rel.HTMLURL,
-		Notes:          rel.Body,
+		LatestVersion:  bestVer,
+		Available:      CompareVersions(bestVer, u.CurrentVersion) > 0,
+		PageURL:        bestRel.HTMLURL,
+		Notes:          bestRel.Body,
 	}
 	if !info.Available {
 		return info, nil
 	}
 
-	wantName := ExpectedLinuxAssetName(latest, u.arch())
-	var target *githubAsset
-	var sumsAsset *githubAsset
-	for i := range rel.Assets {
-		switch rel.Assets[i].Name {
-		case wantName:
-			target = &rel.Assets[i]
-		case "SHA256SUMS":
-			sumsAsset = &rel.Assets[i]
-		}
-	}
-	if target == nil || target.BrowserDownloadURL == "" {
-		return UpdateInfo{}, fmt.Errorf("missing release asset %s", wantName)
-	}
-	info.AssetName = target.Name
-	info.AssetURL = target.BrowserDownloadURL
+	info.AssetName = bestTarget.Name
+	info.AssetURL = bestTarget.BrowserDownloadURL
 
-	if strings.HasPrefix(strings.ToLower(target.Digest), "sha256:") {
-		info.SHA256 = strings.ToLower(strings.TrimSpace(target.Digest[len("sha256:"):]))
-	} else if sumsAsset != nil && sumsAsset.BrowserDownloadURL != "" {
-		sum, err := u.fetchChecksum(ctx, sumsAsset.BrowserDownloadURL, wantName)
+	if strings.HasPrefix(strings.ToLower(bestTarget.Digest), "sha256:") {
+		info.SHA256 = strings.ToLower(strings.TrimSpace(bestTarget.Digest[len("sha256:"):]))
+	} else if bestSums != nil && bestSums.BrowserDownloadURL != "" {
+		sum, err := u.fetchChecksum(ctx, bestSums.BrowserDownloadURL, bestTarget.Name)
 		if err != nil {
 			return UpdateInfo{}, err
 		}

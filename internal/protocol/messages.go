@@ -142,8 +142,8 @@ func boolEnabled(v *bool) bool {
 // ClipTextEnabled 报告纯文本是否同步。字段省略时为 true。
 func (s SharedSettings) ClipTextEnabled() bool { return boolEnabled(s.ClipText) }
 
-// ClipRTFEnabled 报告富文本是否同步。字段省略时为 true。
-func (s SharedSettings) ClipRTFEnabled() bool { return boolEnabled(s.ClipRTF) }
+// ClipRTFEnabled 报告富文本是否同步。字段省略时为 false，避免 VSCode/浏览器带 HTML 的复制在 Linux 终端里无法粘贴。
+func (s SharedSettings) ClipRTFEnabled() bool { return s.ClipRTF != nil && *s.ClipRTF }
 
 // ClipImageEnabled 报告图片是否同步。字段省略时为 true。
 func (s SharedSettings) ClipImageEnabled() bool { return boolEnabled(s.ClipImage) }

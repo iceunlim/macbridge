@@ -324,9 +324,9 @@ systemctl --user enable --now macbridge-linux.service
 
 ## 版本发布
 
-版本号只写在仓库根目录的 `VERSION`，格式是 `主版本.次版本.修订号`，预发布在后面加连字符，例如 `0.2.0-rc.1`。Mac App 的短版本用其中的数字三段。
+三端版本号各自写在仓库根目录的 `versions.json`（`mac`、`linux`、`relay`），格式是 `主版本.次版本.修订号`，预发布在后面加连字符，例如 `0.6.0-rc.1`。Mac App 的短版本用其中的数字三段。
 
-把新的 `VERSION` 推到 `main`。还没有标签 `v<VERSION>` 时，GitHub Actions 会构建这一版并创建 GitHub Release，产物都来自同一次提交：
+把新的 `versions.json` 推到 `main`。GitHub Actions 会分别检查 `mac-v<ver>`、`linux-v<ver>`、`relay-v<ver>`（以及历史 `v<ver>`）：**只改动了哪一端的版本号，就只构建并发布哪一端**，其他端直接跳过：
 
 - `MacBridge_<版本>_macos_arm64.zip`、`MacBridge_<版本>_macos_amd64.zip`。ad-hoc 签名，需要 macOS 15。
 - `macbridge-linux_<版本>_linux_arm64.tar.gz`、`macbridge-linux_<版本>_linux_amd64.tar.gz`。里面是二进制、`macbridge-linux.service` 和 GNOME Shell 扩展。
@@ -344,7 +344,7 @@ internal/protocol/            端到端加密、帧、配对串
 internal/relay/               白名单与内存路由
 internal/linux/               D-Bus 通知、IPC、go-keyring
 proto/crypto_vectors.json     Swift 与 Go 的密码学测试向量
-VERSION                       发布版本号
+versions.json                 三端独立发布版本号（mac / linux / relay）
 Dockerfile                    macbridge-relay 镜像
 .github/workflows/release.yml 版本发布
 deploy/                       Caddy 片段、systemd unit、Docker Compose

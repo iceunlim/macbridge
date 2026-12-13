@@ -88,15 +88,29 @@ func TestUpdaterCheckAndInstallAtomic(t *testing.T) {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/repos/iceunlim/macbridge/releases/latest":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"tag_name": "v0.2.0",
-				"html_url": srv.URL + "/releases/v0.2.0",
-				"assets": []map[string]any{
-					{
-						"name":                 assetName,
-						"browser_download_url": srv.URL + "/download/" + assetName,
-						"digest":               "sha256:" + sum,
+		case "/repos/iceunlim/macbridge/releases":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"tag_name": "mac-v0.9.0",
+					"html_url": srv.URL + "/releases/mac-v0.9.0",
+					"assets": []map[string]any{
+						{"name": "MacBridge_0.9.0_macos_arm64.zip", "browser_download_url": srv.URL + "/download/mac.zip"},
+					},
+				},
+				{
+					"tag_name": "relay-v0.9.0",
+					"html_url": srv.URL + "/releases/relay-v0.9.0",
+					"assets":   []map[string]any{},
+				},
+				{
+					"tag_name": "linux-v0.2.0",
+					"html_url": srv.URL + "/releases/linux-v0.2.0",
+					"assets": []map[string]any{
+						{
+							"name":                 assetName,
+							"browser_download_url": srv.URL + "/download/" + assetName,
+							"digest":               "sha256:" + sum,
+						},
 					},
 				},
 			})

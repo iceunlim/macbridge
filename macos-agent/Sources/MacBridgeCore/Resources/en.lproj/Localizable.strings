@@ -58,6 +58,7 @@
 "settings.clip_kinds" = "Types";
 "settings.clip_text" = "Plain text";
 "settings.clip_rtf" = "Rich text";
+"settings.clip_rtf_help" = "Sync HTML formatting from browsers and editors. Because GNOME clipboard exposes one MIME type at a time, pasting HTML into plain-text terminals on Linux may not work while enabled.";
 "settings.clip_image" = "Images";
 "settings.clip_files" = "Files";
 "settings.otp_patterns" = "OTP patterns";

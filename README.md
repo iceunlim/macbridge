@@ -324,9 +324,9 @@ Path: Docker Compose uses [`deploy/docker/relay.json`](deploy/docker/relay.json.
 
 ## Releases
 
-The version lives only in `VERSION` at the repository root: `MAJOR.MINOR.PATCH`, with an optional hyphen suffix for a prerelease such as `0.2.0-rc.1`. The Mac app's short version is the numeric triple.
+Component versions live in `versions.json` at the repository root (`mac`, `linux`, `relay`): `MAJOR.MINOR.PATCH`, with an optional hyphen suffix for a prerelease such as `0.6.0-rc.1`. The Mac app's short version is the numeric triple.
 
-Push the new `VERSION` to `main`. If the tag `v<VERSION>` does not exist yet, GitHub Actions builds that version and opens a GitHub Release. Every asset comes from the same commit:
+Push the updated `versions.json` to `main`. GitHub Actions checks `mac-v<ver>`, `linux-v<ver>`, and `relay-v<ver>` (plus legacy `v<ver>`) independently and builds/publishes **only the components whose version changed**:
 
 - `MacBridge_<version>_macos_arm64.zip` and `MacBridge_<version>_macos_amd64.zip`. Ad-hoc signed. Requires macOS 15.
 - `macbridge-linux_<version>_linux_arm64.tar.gz` and `macbridge-linux_<version>_linux_amd64.tar.gz`. Each archive contains the binary, `macbridge-linux.service`, and the GNOME Shell extension.
@@ -344,7 +344,7 @@ internal/protocol/            E2EE, frames, pairing strings
 internal/relay/               allowlist and in-memory routing
 internal/linux/               D-Bus notifications, IPC, go-keyring
 proto/crypto_vectors.json     Swift ↔ Go cryptographic test vectors
-VERSION                       release version
+versions.json                 independent release versions (mac / linux / relay)
 Dockerfile                    macbridge-relay image
 .github/workflows/release.yml versioned release
 deploy/                       Caddy snippet, systemd units, Docker Compose

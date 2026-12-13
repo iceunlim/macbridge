@@ -76,10 +76,10 @@ import Testing
     {"relay_url":"wss://relay.example","pair_id":"default","peer_pub":"abc"}
     """
     let decoded = try JSONDecoder().decode(AgentConfig.self, from: Data(legacy.utf8))
-    #expect(decoded.clip_text && decoded.clip_rtf && decoded.clip_image && decoded.clip_files)
+    #expect(decoded.clip_text && !decoded.clip_rtf && decoded.clip_image && decoded.clip_files)
     let settings = try JSONDecoder().decode(SharedSettings.self, from: Data(#"{"enable_clipboard":true,"clip_files":false}"#.utf8))
     #expect(settings.clip_files == false)
-    #expect(settings.clip_text && settings.clip_image && settings.clip_rtf)
+    #expect(settings.clip_text && settings.clip_image && !settings.clip_rtf)
     #expect(decoded.lan_direct_enabled)
     #expect(decoded.mark_transient)
     #expect(decoded.lan_max_clip_bytes == ProtocolConst.defaultLANMaxClipBytes)

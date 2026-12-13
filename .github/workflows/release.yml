@@ -1,8 +1,8 @@
-# 版本发布。仓库根目录 VERSION 是唯一版本号。
-# 推到 main 时，若还没有标签 v<VERSION>，就构建并发布这一版：
-#   Mac 客户端 arm64 与 amd64、Linux 客户端 arm64 与 amd64、同版本中继镜像。
-# 正式版更新 Docker latest；版本号含连字符（如 0.2.0-rc.1）只作为预发布。
-# workflow_dispatch 仅在该标签已经指向当前提交时重打产物。
+# 分端版本发布。仓库根目录 versions.json 分别记录 mac、linux、relay 三个版本号。
+# 推到 main 时，按组件检查对应标签（mac-v<ver>、linux-v<ver>、relay-v<ver>，以及历史 v<ver>）：
+#   哪个组件版本有新值，就只构建并发布哪一端，互不陪跑。
+# 正式版更新 Docker latest（仅当 relay 发布时）；版本号含连字符（如 0.6.0-rc.1）作为预发布。
+# workflow_dispatch 仅在某组件标签已经指向当前提交时重打该组件产物。
 # secret：DOCKERHUB_TOKEN（Docker Hub Access Token，Read & Write）。
 
 name: Release
@@ -23,56 +23,81 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.version.outputs.tag }}
-      minor: ${{ steps.version.outputs.minor }}
-      release: ${{ steps.version.outputs.release }}
-      prerelease: ${{ steps.version.outputs.prerelease }}
+      mac_version: ${{ steps.plan.outputs.mac_version }}
+      mac_tag: ${{ steps.plan.outputs.mac_tag }}
+      mac_release: ${{ steps.plan.outputs.mac_release }}
+      mac_prerelease: ${{ steps.plan.outputs.mac_prerelease }}
+      linux_version: ${{ steps.plan.outputs.linux_version }}
+      linux_tag: ${{ steps.plan.outputs.linux_tag }}
+      linux_release: ${{ steps.plan.outputs.linux_release }}
+      linux_prerelease: ${{ steps.plan.outputs.linux_prerelease }}
+      relay_version: ${{ steps.plan.outputs.relay_version }}
+      relay_tag: ${{ steps.plan.outputs.relay_tag }}
+      relay_minor: ${{ steps.plan.outputs.relay_minor }}
+      relay_release: ${{ steps.plan.outputs.relay_release }}
+      relay_prerelease: ${{ steps.plan.outputs.relay_prerelease }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Decide whether this commit is a new version
-        id: version
+      - name: Decide which components to release
+        id: plan
         run: |
           set -euo pipefail
-          version="$(tr -d '[:space:]' < VERSION)"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "VERSION must be semver, got: ${version:-<empty>}" >&2
-            exit 1
-          fi
-          tag="v${version}"
-          base="${version%%-*}"
-          minor="${base%.*}"
-          prerelease=false
-          [[ "$version" == *-* ]] && prerelease=true
-          release=false
-          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-              tagged="$(git rev-parse "${tag}^{}")"
-              if [ "$tagged" != "$GITHUB_SHA" ]; then
-                echo "tag ${tag} points at ${tagged}, not ${GITHUB_SHA}. Bump VERSION." >&2
-                exit 1
-              fi
-              release=true
-            fi
-          else
-            release=true
-          fi
-          {
-            echo "version=${version}"
-            echo "tag=${tag}"
-            echo "minor=${minor}"
-            echo "release=${release}"
-            echo "prerelease=${prerelease}"
-          } >> "$GITHUB_OUTPUT"
-          echo "version=${version} release=${release} prerelease=${prerelease}"
+          python3 - "${{ github.event_name }}" "${{ github.sha }}" "$GITHUB_OUTPUT" <<'PY'
+          import json, re, subprocess, sys
 
-  test:
+          event_name, head_sha, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          versions = json.load(open("versions.json", encoding="utf-8"))
+          semver = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$")
+
+          def tag_sha(tag: str):
+              res = subprocess.run(
+                  ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{}}"],
+                  capture_output=True, text=True,
+              )
+              return res.stdout.strip() if res.returncode == 0 else None
+
+          lines = []
+          for comp in ("mac", "linux", "relay"):
+              ver = str(versions.get(comp, "")).strip()
+              if not semver.match(ver):
+                  sys.exit(f"versions.json[{comp!r}] must be semver, got: {ver!r}")
+              tag = f"{comp}-v{ver}"
+              legacy_tag = f"v{ver}"
+              prerelease = "-" in ver
+              base = ver.split("-", 1)[0]
+              minor = ".".join(base.split(".")[:2])
+
+              existing_comp = tag_sha(tag)
+              existing_legacy = tag_sha(legacy_tag)
+              release = False
+              if existing_comp is not None:
+                  if event_name == "workflow_dispatch" and existing_comp == head_sha:
+                      release = True
+              elif existing_legacy is not None:
+                  # 历史单版本标签 v<ver> 已覆盖该版本，不重复发布。
+                  release = False
+              else:
+                  release = True
+
+              lines.append(f"{comp}_version={ver}")
+              lines.append(f"{comp}_tag={tag}")
+              lines.append(f"{comp}_release={'true' if release else 'false'}")
+              lines.append(f"{comp}_prerelease={'true' if prerelease else 'false'}")
+              if comp == "relay":
+                  lines.append(f"relay_minor={minor}")
+              print(f"{comp}: version={ver} tag={tag} release={release} prerelease={prerelease}")
+
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+  test-go:
     needs: plan
-    if: needs.plan.outputs.release == 'true'
+    if: needs.plan.outputs.linux_release == 'true' || needs.plan.outputs.relay_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -87,8 +112,8 @@ jobs:
         run: go test ./...
 
   linux:
-    needs: [plan, test]
-    if: needs.plan.outputs.release == 'true'
+    needs: [plan, test-go]
+    if: needs.plan.outputs.linux_release == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -111,7 +136,7 @@ jobs:
 
       - name: Package Linux client
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.linux_version }}
           GOARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
@@ -131,11 +156,68 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
-          path: dist/macbridge-linux_${{ needs.plan.outputs.version }}_linux_${{ matrix.arch }}.tar.gz
+          path: dist/macbridge-linux_${{ needs.plan.outputs.linux_version }}_linux_${{ matrix.arch }}.tar.gz
+
+  publish-linux:
+    needs: [plan, linux]
+    if: needs.plan.outputs.linux_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download Linux archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish Linux tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.linux_version }}
+          TAG: ${{ needs.plan.outputs.linux_tag }}
+          PRERELEASE: ${{ needs.plan.outputs.linux_prerelease }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cd "$GITHUB_WORKSPACE"
+          prev="$(git tag -l 'linux-v[0-9]*' 'v[0-9]*' --sort=-creatordate | grep -vx "$TAG" | head -1 || true)"
+          if [ -n "$prev" ]; then
+            commits="$(git log --pretty=format:'- %s (%h)' "${prev}..HEAD")"
+          else
+            commits="$(git log --pretty=format:'- %s (%h)')"
+          fi
+          {
+            echo "MacBridge Linux ${VERSION}"
+            echo
+            echo "- Linux 客户端 arm64、amd64（\`macbridge-linux\`、systemd 用户单元、GNOME Shell 扩展）"
+            echo
+            echo "### 变更"
+            echo
+            echo "$commits"
+          } > notes-linux.md
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/${TAG}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            create=(gh release create "$TAG" dist/* --title "MacBridge Linux ${VERSION}" --notes-file notes-linux.md --target "$GITHUB_SHA")
+            if [ "$PRERELEASE" = "true" ]; then
+              create+=(--prerelease)
+            fi
+            "${create[@]}"
+          fi
 
   macos:
-    needs: [plan, test]
-    if: needs.plan.outputs.release == 'true'
+    needs: plan
+    if: needs.plan.outputs.mac_release == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -151,12 +233,45 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Import macOS signing certificate (if configured)
+        env:
+          CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CERT_P12_BASE64:-}" ] || [ -z "${SIGN_IDENTITY:-}" ]; then
+            echo "No signing certificate configured, falling back to ad-hoc signing."
+            exit 0
+          fi
+          KC_PATH="$RUNNER_TEMP/macbridge-build.keychain-db"
+          KC_PASS="$(openssl rand -hex 16)"
+          P12_PATH="$RUNNER_TEMP/macbridge-cert.p12"
+          printf '%s' "$CERT_P12_BASE64" | base64 --decode > "$P12_PATH"
+          security create-keychain -p "$KC_PASS" "$KC_PATH"
+          security set-keychain-settings -lut 21600 "$KC_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+          security import "$P12_PATH" -k "$KC_PATH" -P "$CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC_PATH"
+          security list-keychains -d user -s "$KC_PATH" login.keychain
+          rm -f "$P12_PATH"
+
       - name: Build MacBridge.app
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: bash macos-agent/scripts/build_app.sh "${{ matrix.arch }}"
+
+      - name: Clean temporary keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/macbridge-cert.p12"
+          if [ -f "$RUNNER_TEMP/macbridge-build.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/macbridge-build.keychain-db" || true
+          fi
 
       - name: Zip the app
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.mac_version }}
           ASSET: ${{ matrix.asset }}
         run: |
           set -euo pipefail
@@ -169,15 +284,74 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
-          path: dist/MacBridge_${{ needs.plan.outputs.version }}_${{ matrix.asset }}.zip
+          path: dist/MacBridge_${{ needs.plan.outputs.mac_version }}_${{ matrix.asset }}.zip
 
-  relay:
-    needs: [plan, test]
-    if: needs.plan.outputs.release == 'true'
+  publish-mac:
+    needs: [plan, macos]
+    if: needs.plan.outputs.mac_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download Mac archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: macos_*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish Mac tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.mac_version }}
+          TAG: ${{ needs.plan.outputs.mac_tag }}
+          PRERELEASE: ${{ needs.plan.outputs.mac_prerelease }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cd "$GITHUB_WORKSPACE"
+          prev="$(git tag -l 'mac-v[0-9]*' 'v[0-9]*' --sort=-creatordate | grep -vx "$TAG" | head -1 || true)"
+          if [ -n "$prev" ]; then
+            commits="$(git log --pretty=format:'- %s (%h)' "${prev}..HEAD")"
+          else
+            commits="$(git log --pretty=format:'- %s (%h)')"
+          fi
+          {
+            echo "MacBridge macOS ${VERSION}"
+            echo
+            echo "- macOS 客户端 arm64、amd64（ad-hoc 签名，macOS 15+）"
+            echo
+            echo "### 变更"
+            echo
+            echo "$commits"
+          } > notes-mac.md
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/${TAG}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            create=(gh release create "$TAG" dist/* --title "MacBridge macOS ${VERSION}" --notes-file notes-mac.md --target "$GITHUB_SHA")
+            if [ "$PRERELEASE" = "true" ]; then
+              create+=(--prerelease)
+            fi
+            "${create[@]}"
+          fi
+
+  relay:
+    needs: [plan, test-go]
+    if: needs.plan.outputs.relay_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -194,9 +368,9 @@ jobs:
       - name: Image tags
         id: tags
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
-          MINOR: ${{ needs.plan.outputs.minor }}
-          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+          VERSION: ${{ needs.plan.outputs.relay_version }}
+          MINOR: ${{ needs.plan.outputs.relay_minor }}
+          PRERELEASE: ${{ needs.plan.outputs.relay_prerelease }}
         run: |
           set -euo pipefail
           {
@@ -219,86 +393,44 @@ jobs:
           tags: ${{ steps.tags.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/iceunlim/macbridge
-            org.opencontainers.image.version=${{ needs.plan.outputs.version }}
+            org.opencontainers.image.version=${{ needs.plan.outputs.relay_version }}
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max,ignore-error=true
 
-  publish:
-    needs: [plan, linux, macos, relay]
-    if: needs.plan.outputs.release == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Download Linux archives
-        uses: actions/download-artifact@v8
-        with:
-          pattern: linux-*
-          path: dist
-          merge-multiple: true
-
-      - name: Download Mac archives
-        uses: actions/download-artifact@v8
-        with:
-          pattern: macos_*
-          path: dist
-          merge-multiple: true
-
-      - name: Write checksums and release notes
+      - name: Publish Relay tag and GitHub Release
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
-          TAG: ${{ needs.plan.outputs.tag }}
-          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.relay_version }}
+          TAG: ${{ needs.plan.outputs.relay_tag }}
+          PRERELEASE: ${{ needs.plan.outputs.relay_prerelease }}
         run: |
           set -euo pipefail
-          cd dist
-          sha256sum -- * > SHA256SUMS
-          cd "$GITHUB_WORKSPACE"
-          prev="$(git tag -l 'v[0-9]*' --sort=-v:refname | grep -vx "$TAG" | head -1 || true)"
+          prev="$(git tag -l 'relay-v[0-9]*' 'v[0-9]*' --sort=-creatordate | grep -vx "$TAG" | head -1 || true)"
           if [ -n "$prev" ]; then
             commits="$(git log --pretty=format:'- %s (%h)' "${prev}..HEAD")"
           else
             commits="$(git log --pretty=format:'- %s (%h)')"
           fi
           {
-            echo "MacBridge ${VERSION}"
+            echo "MacBridge Relay ${VERSION}"
             echo
             if [ "$PRERELEASE" = "true" ]; then
               echo "预发布。Docker 标签 \`latest\` 不更新。"
               echo
             fi
-            echo "这一版的产物："
-            echo
-            echo "- macOS 客户端 arm64、amd64（ad-hoc 签名，macOS 15+）"
-            echo "- Linux 客户端 arm64、amd64（\`macbridge-linux\`、systemd 用户单元、GNOME Shell 扩展）"
             echo "- 中继镜像 \`iceunlim/macbridge-relay:${VERSION}\`（linux/amd64、linux/arm64）"
             echo
             echo "### 变更"
             echo
             echo "$commits"
-          } > notes.md
-
-      - name: Publish tag and GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.plan.outputs.version }}
-          TAG: ${{ needs.plan.outputs.tag }}
-          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
-        run: |
-          set -euo pipefail
+          } > notes-relay.md
           if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
             git tag "$TAG" "$GITHUB_SHA"
             git push origin "refs/tags/${TAG}"
           fi
-          args=(dist/*)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${args[@]}" --clobber
-          else
-            create=(gh release create "$TAG" "${args[@]}" --title "MacBridge ${VERSION}" --notes-file notes.md --target "$GITHUB_SHA")
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            create=(gh release create "$TAG" --title "MacBridge Relay ${VERSION}" --notes-file notes-relay.md --target "$GITHUB_SHA")
             if [ "$PRERELEASE" = "true" ]; then
               create+=(--prerelease)
             fi

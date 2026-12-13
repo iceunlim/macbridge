@@ -96,35 +96,30 @@ final class UpdateController: ObservableObject {
         guard !isBusy else { return }
         state = .checking
         do {
-            let release = try await fetchLatest()
+            let match = try await fetchLatestMacRelease()
             let now = Date()
             lastCheck = now
             UserDefaults.standard.set(now, forKey: Self.lastCheckKey)
 
-            guard let latest = release.version,
-                  ReleaseVersion.compare(latest, currentVersion) > 0 else {
+            guard let match, ReleaseVersion.compare(match.version, currentVersion) > 0 else {
                 state = .upToDate
                 return
             }
-            let wantName = ReleaseChecksum.expectedMacAssetName(version: latest, arch: currentArch)
-            guard let asset = release.assets.first(where: { $0.name == wantName }) else {
-                throw UpdateError.noAsset
-            }
             let sha256: String
-            if let direct = ReleaseChecksum.extractDigest(asset.digest) {
+            if let direct = ReleaseChecksum.extractDigest(match.asset.digest) {
                 sha256 = direct
-            } else if let sums = release.assets.first(where: { $0.name == "SHA256SUMS" }),
-                      let parsed = try await fetchChecksum(from: sums.browserDownloadURL, filename: wantName) {
+            } else if let sums = match.release.assets.first(where: { $0.name == "SHA256SUMS" }),
+                      let parsed = try await fetchChecksum(from: sums.browserDownloadURL, filename: match.asset.name) {
                 sha256 = parsed
             } else {
                 throw UpdateError.missingChecksum
             }
 
             state = .available(UpdateInfo(
-                version: latest,
-                pageURL: release.htmlURL,
-                assetURL: asset.browserDownloadURL,
-                assetName: asset.name,
+                version: match.version,
+                pageURL: match.release.htmlURL,
+                assetURL: match.asset.browserDownloadURL,
+                assetName: match.asset.name,
                 sha256: sha256
             ))
         } catch {
@@ -163,8 +158,9 @@ final class UpdateController: ObservableObject {
         #endif
     }
 
-    private func fetchLatest() async throws -> GitHubRelease {
-        guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases/latest") else {
+    /// 查询 GitHub Releases 列表并筛选 mac-v*（兼容历史 v*）且包含本机架构 zip 的最高正式版，忽略仅发布 Linux 或中继的 Release。
+    private func fetchLatestMacRelease() async throws -> (release: GitHubRelease, version: String, asset: GitHubAsset)? {
+        guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases?per_page=30") else {
             throw UpdateError.noAsset
         }
         var req = URLRequest(url: url)
@@ -179,11 +175,21 @@ final class UpdateController: ObservableObject {
         guard http.statusCode == 200 else {
             throw UpdateError.server(http.statusCode)
         }
-        let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
-        guard !release.draft, !release.prerelease else {
-            throw UpdateError.noRelease
+        let releases = try JSONDecoder().decode([GitHubRelease].self, from: data)
+        var best: (release: GitHubRelease, version: String, asset: GitHubAsset)?
+        for rel in releases where !rel.draft && !rel.prerelease {
+            guard let ver = ReleaseVersion.parseTag(rel.tagName, prefix: "mac-v") else { continue }
+            let wantName = ReleaseChecksum.expectedMacAssetName(version: ver, arch: currentArch)
+            guard let asset = rel.assets.first(where: { $0.name == wantName }) else { continue }
+            if let currentBest = best {
+                if ReleaseVersion.compare(ver, currentBest.version) > 0 {
+                    best = (rel, ver, asset)
+                }
+            } else {
+                best = (rel, ver, asset)
+            }
         }
-        return release
+        return best
     }
 
     private func fetchChecksum(from url: URL, filename: String) async throws -> String? {

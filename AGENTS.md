@@ -4,7 +4,7 @@ Mac 菜单栏程序、Linux 用户级守护进程，以及 GNOME Shell 51 扩展
 
 ## 构建与检查
 
-- 版本号在仓库根目录 `VERSION`。
+- 三端独立版本号在仓库根目录 `versions.json`（`mac`、`linux`、`relay`），发布标签分别为 `mac-v*`、`linux-v*`、`relay-v*`。
 - Mac 应用：`bash macos-agent/scripts/build_app.sh`。测试在 `macos-agent` 目录执行 `swift test`。
 - Linux：`go test ./...`。
 - GNOME 文案：`bash gnome-extension/scripts/compile-translations.sh`。

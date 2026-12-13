@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 构建 ad-hoc 签名的 MacBridge.app。版本取自仓库根目录 VERSION。
+# 构建 ad-hoc 签名的 MacBridge.app。版本取自仓库根目录 versions.json 的 mac 字段。
 # 可选参数是目标架构：arm64 或 x86_64。省略时用本机架构。
 set -euo pipefail
 
@@ -10,9 +10,9 @@ DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME"
 ARCH="${1:-}"
 
-VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
+VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mac"].strip())' "$REPO_ROOT/versions.json")"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-  echo "VERSION 必须是语义化版本，当前是: ${VERSION:-<empty>}" >&2
+  echo "versions.json 中的 mac 必须是语义化版本，当前是: ${VERSION:-<empty>}" >&2
   exit 1
 fi
 # Info.plist 只用数字三段。预发布后缀留在文件名和 git 标签上。
@@ -65,5 +65,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_DIR"
-echo "Built and ad-hoc signed: $APP_DIR ($MARKETING${ARCH:+ $ARCH})"
+SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:--}"
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
+echo "Built and signed ($SIGN_IDENTITY): $APP_DIR ($MARKETING${ARCH:+ $ARCH})"

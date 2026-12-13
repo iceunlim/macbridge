@@ -58,6 +58,7 @@
 "settings.clip_kinds" = "类型";
 "settings.clip_text" = "纯文本";
 "settings.clip_rtf" = "富文本";
+"settings.clip_rtf_help" = "开启后同步网页与文档的 HTML 格式。GNOME 剪贴板一次只提供一种格式，开启后在 Linux 终端等纯文本程序里粘贴代码可能会为空。";
 "settings.clip_image" = "图片";
 "settings.clip_files" = "文件";
 "settings.otp_patterns" = "验证码正则";

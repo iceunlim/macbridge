@@ -88,7 +88,7 @@ private final class SettingsFormModel: ObservableObject {
     @Published var excluded = ""
     @Published var ignored = ""
     @Published var clipText = true
-    @Published var clipRTF = true
+    @Published var clipRTF = false
     @Published var clipImage = true
     @Published var clipFiles = true
     @Published var lanDirect = true
@@ -427,6 +427,7 @@ private struct ClipboardSettings: View {
             Section(L10n.text("settings.clip_kinds")) {
                 Toggle(L10n.text("settings.clip_text"), isOn: $model.clipText)
                 Toggle(L10n.text("settings.clip_rtf"), isOn: $model.clipRTF)
+                    .help(L10n.text("settings.clip_rtf_help"))
                 Toggle(L10n.text("settings.clip_image"), isOn: $model.clipImage)
                 Toggle(L10n.text("settings.clip_files"), isOn: $model.clipFiles)
             }

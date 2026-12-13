@@ -19,6 +19,22 @@ public enum ReleaseVersion {
         return lPre > rPre ? 1 : -1
     }
 
+    /// 从 Release 标签提取目标组件的版本号。支持组件前缀（如 "mac-v0.5.2"）和历史统一前缀（如 "v0.5.1"），拒绝其他组件前缀。
+    public static func parseTag(_ tag: String, prefix: String) -> String? {
+        let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix(prefix) {
+            let v = String(trimmed.dropFirst(prefix.count))
+            guard let first = v.first, first.isNumber else { return nil }
+            return v
+        }
+        if (trimmed.hasPrefix("v") || trimmed.hasPrefix("V")), trimmed.count > 1 {
+            let v = String(trimmed.dropFirst())
+            guard let first = v.first, first.isNumber else { return nil }
+            return v
+        }
+        return nil
+    }
+
     private static func split(_ raw: String) -> ([Int], String) {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasPrefix("v") || s.hasPrefix("V") {

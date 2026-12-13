@@ -74,7 +74,7 @@ export default class MacBridgeExtension extends Extension {
         };
         this._maxClipBytes = MAX_CLIPBOARD_BYTES;
         this._lanMaxClipBytes = 200 * 1024 * 1024;
-        this._kinds = {text: true, rtf: true, image: true, files: true};
+        this._kinds = {text: true, rtf: false, image: true, files: true};
         this._historyEnabled = false;
         this._historyPending = null;
         this._historyMenuOpen = false;
@@ -405,7 +405,7 @@ export default class MacBridgeExtension extends Extension {
                     this._lanMaxClipBytes = msg.settings.lan_max_clip_bytes;
                 this._kinds = {
                     text: msg.settings.clip_text !== false,
-                    rtf: msg.settings.clip_rtf !== false,
+                    rtf: msg.settings.clip_rtf === true,
                     image: msg.settings.clip_image !== false,
                     files: msg.settings.clip_files !== false,
                 };
@@ -621,12 +621,15 @@ export default class MacBridgeExtension extends Extension {
 
         const mimes = this._clipboard.get_mimetypes(St.ClipboardType.CLIPBOARD) || [];
         const has = mime => mimes.includes(mime);
-        const kinds = this._kinds || {text: true, rtf: true, image: true, files: true};
+        const kinds = this._kinds || {text: true, rtf: false, image: true, files: true};
         const hasText = mimes.some(m =>
             m === 'text/plain;charset=utf-8' || m === 'text/plain' || m === 'UTF8_STRING'
         );
 
-        if (kinds.files && (has('text/uri-list') || has('x-special/gnome-copied-files'))) {
+        if (has('text/uri-list') || has('x-special/gnome-copied-files')) {
+            // 文件管理器复制文件时附带纯文本路径；关闭文件同步时直接跳过，不误传路径。
+            if (!kinds.files)
+                return;
             const mime = has('text/uri-list') ? 'text/uri-list' : 'x-special/gnome-copied-files';
             this._clipboard.get_content(St.ClipboardType.CLIPBOARD, mime, (_cb, bytes) => {
                 if (this._destroyed || !bytes)
