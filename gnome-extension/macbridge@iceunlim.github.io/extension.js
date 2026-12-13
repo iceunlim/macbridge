@@ -1,7 +1,6 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
@@ -14,203 +13,6 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 const MAX_CLIPBOARD_BYTES = 10 * 1024 * 1024;
 const IPC_SPILL = 256 * 1024;
 const RECONNECT_DELAY_SEC = 3;
-
-// St.Clipboard 一次只能挂一种 MIME。多种格式时用内存选择源同时提供，失败再退回第一种。
-const MacBridgeClipSource = GObject.registerClass(
-class MacBridgeClipSource extends Meta.SelectionSource {
-    _init(items) {
-        super._init();
-        this._items = items;
-        this._streams = new Map();
-    }
-
-    vfunc_get_mimetypes() {
-        return this._items.map(item => item.mime);
-    }
-
-    vfunc_read_async(mime, cancellable, callback) {
-        const item = this._items.find(entry => entry.mime === mime);
-        const task = Gio.Task.new(this, cancellable, callback);
-        if (!item) {
-            task.return_new_error_literal(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND, 'mime missing');
-            return;
-        }
-        // 按 Gio.Task 关联流，避免并发请求多种 MIME 时互相覆盖。
-        this._streams.set(task, Gio.MemoryInputStream.new_from_bytes(item.bytes));
-        task.return_boolean(true);
-    }
-
-    vfunc_read_finish(result) {
-        const stream = this._streams.get(result);
-        this._streams.delete(result);
-        result.propagate_boolean();
-        if (!stream)
-            throw new Error('clipboard read failed');
-        return stream;
-    }
-});
-
-// 大块剪贴板只声明 MIME。真正读取时才向守护进程拉取，避免历史工具把正文提前拷进 GJS。
-const MacBridgeLazySource = GObject.registerClass(
-class MacBridgeLazySource extends Meta.SelectionSource {
-    _init(offer, requestPull) {
-        super._init();
-        this._offer = offer;
-        this._requestPull = requestPull;
-        this._streams = new Map();
-        this._waiters = new Map();
-        this._cached = null;
-        this._pullSent = false;
-    }
-
-    vfunc_get_mimetypes() {
-        return this._mimes();
-    }
-
-    _mimes() {
-        const offer = this._offer;
-        const mimes = [];
-        if (offer.kind === 'files') {
-            mimes.push('x-special/gnome-copied-files', 'text/uri-list');
-        } else if (offer.kind === 'rtf' || offer.mime === 'text/html') {
-            mimes.push('text/html');
-            if (offer.text_fallback)
-                mimes.push('text/plain;charset=utf-8');
-        } else if (offer.kind === 'image') {
-            mimes.push(offer.mime || 'image/png');
-        } else {
-            mimes.push(offer.mime || 'text/plain;charset=utf-8');
-        }
-        if (offer.transient)
-            mimes.push('x-kde-passwordManagerHint');
-        return mimes;
-    }
-
-    vfunc_read_async(mime, _cancellable, callback) {
-        const task = Gio.Task.new(this, null, callback);
-        if (mime === 'x-kde-passwordManagerHint') {
-            this._streams.set(task, this._memoryStream('secret'));
-            task.return_boolean(true);
-            return;
-        }
-        if (mime.startsWith('text/plain') &&
-            (this._offer.kind === 'rtf' || this._offer.mime === 'text/html') &&
-            this._offer.text_fallback) {
-            this._streams.set(task, this._memoryStream(this._offer.text_fallback));
-            task.return_boolean(true);
-            return;
-        }
-        if (!this._mimes().includes(mime)) {
-            task.return_new_error_literal(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND, 'mime missing');
-            return;
-        }
-        if (this._cached && this._cached.offer_id === this._offer.offer_id) {
-            this._resolveTask(task, mime, this._cached, null);
-            return;
-        }
-        const waiter = {task, mime, timer: 0};
-        const list = this._waiters.get(this._offer.offer_id) || [];
-        list.push(waiter);
-        this._waiters.set(this._offer.offer_id, list);
-        waiter.timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 20, () => {
-            waiter.timer = 0;
-            this._failWaiter(waiter, 'timeout');
-            return GLib.SOURCE_REMOVE;
-        });
-        if (!this._pullSent) {
-            this._pullSent = true;
-            this._requestPull(this._offer.offer_id, mime);
-        }
-    }
-
-    vfunc_read_finish(result) {
-        const stream = this._streams.get(result);
-        this._streams.delete(result);
-        result.propagate_boolean();
-        if (!stream)
-            throw new Error('clipboard read failed');
-        return stream;
-    }
-
-    complete(msg) {
-        if (!msg || msg.offer_id !== this._offer.offer_id)
-            return;
-        if (msg.error)
-            this._pullSent = false;
-        else
-            this._cached = msg;
-        const list = this._waiters.get(msg.offer_id) || [];
-        this._waiters.delete(msg.offer_id);
-        for (const waiter of list)
-            this._resolveTask(waiter.task, waiter.mime, msg, waiter);
-    }
-
-    cancelAll() {
-        for (const list of this._waiters.values()) {
-            for (const waiter of list)
-                this._failWaiter(waiter, 'cancelled');
-        }
-        this._waiters.clear();
-    }
-
-    _resolveTask(task, mime, msg, waiter) {
-        if (waiter?.timer) {
-            GLib.source_remove(waiter.timer);
-            waiter.timer = 0;
-        }
-        if (msg.error) {
-            task.return_new_error_literal(Gio.IOErrorEnum, Gio.IOErrorEnum.FAILED, String(msg.error));
-            return;
-        }
-        try {
-            this._streams.set(task, this._streamFor(mime, msg));
-            task.return_boolean(true);
-        } catch (err) {
-            task.return_new_error_literal(Gio.IOErrorEnum, Gio.IOErrorEnum.FAILED, String(err));
-        }
-    }
-
-    _failWaiter(waiter, message) {
-        const id = this._offer.offer_id;
-        const list = this._waiters.get(id) || [];
-        this._waiters.set(id, list.filter(item => item !== waiter));
-        if (waiter.timer) {
-            GLib.source_remove(waiter.timer);
-            waiter.timer = 0;
-        }
-        try {
-            waiter.task.return_new_error_literal(Gio.IOErrorEnum, Gio.IOErrorEnum.TIMED_OUT, message);
-        } catch (_err) {
-            // 任务可能已经被完成。
-        }
-    }
-
-    _streamFor(mime, msg) {
-        if (mime === 'x-kde-passwordManagerHint')
-            return this._memoryStream('secret');
-        if (typeof msg.text === 'string' && msg.text.length > 0) {
-            let text = msg.text;
-            if (mime === 'x-special/gnome-copied-files' || mime === 'text/uri-list') {
-                const uris = text.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith('file://'));
-                text = mime === 'x-special/gnome-copied-files'
-                    ? `copy\n${uris.join('\n')}\n`
-                    : `${uris.join('\n')}\n`;
-            }
-            return this._memoryStream(text);
-        }
-        if (msg.file_path) {
-            const file = Gio.File.new_for_path(msg.file_path);
-            return file.read(null);
-        }
-        if (msg.data_b64)
-            return Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(GLib.base64_decode(msg.data_b64)));
-        throw new Error('empty offer');
-    }
-
-    _memoryStream(text) {
-        return Gio.MemoryInputStream.new_from_bytes(new GLib.Bytes(new TextEncoder().encode(text)));
-    }
-});
 
 export default class MacBridgeExtension extends Extension {
     enable() {
@@ -277,8 +79,7 @@ export default class MacBridgeExtension extends Extension {
         this._historyPending = null;
         this._historyMenuOpen = false;
         this._suppressHistoryActivate = false;
-        this._clipSource = null;
-        this._lazySource = null;
+        this._pendingOffer = null;
         this._updating = false;
         this._tips = new Map();
 
@@ -306,10 +107,7 @@ export default class MacBridgeExtension extends Extension {
         this._clearReconnectTimer();
         this._closeConnection();
 
-        if (this._lazySource) {
-            this._lazySource.cancelAll();
-            this._lazySource = null;
-        }
+        this._pendingOffer = null;
         if (this._indicator) {
             this._indicator.destroy();
             this._indicator = null;
@@ -630,8 +428,10 @@ export default class MacBridgeExtension extends Extension {
             this._installLazyOffer(msg.offer);
             return;
         }
-        if (msg.type === 'offer_ready' && this._lazySource)
-            this._lazySource.complete(msg);
+        if (msg.type === 'offer_ready') {
+            this._completeOffer(msg);
+            return;
+        }
         if (msg.type === 'history_list_resp') {
             this._showHistoryList(msg);
             return;
@@ -648,27 +448,45 @@ export default class MacBridgeExtension extends Extension {
         }
     }
 
+    // GNOME Shell 51 的 GJS 不支持覆写带异步回调参数的 Meta.SelectionSource.vfunc_read_async。
+    // 收到大块 offer 时，由守护进程按当前通道（局域网/中继）分片拉取落盘后写入 St.Clipboard。
     _installLazyOffer(offer) {
-        this._suppressUntilUs = GLib.get_monotonic_time() + 500000;
-        this._clearLazy();
-        if (!this._selection || !offer)
+        if (!offer || !offer.offer_id)
             return;
-        try {
-            const source = new MacBridgeLazySource(offer, (offerId, mime) => {
-                this._sendJSON({type: 'pull_offer', offer_id: offerId, mime});
-            });
-            this._lazySource = source;
-            this._selection.set_owner(Meta.SelectionType.SELECTION_CLIPBOARD, source);
-        } catch (_err) {
-            this._lazySource = null;
+        this._pendingOffer = offer;
+        const mime = offer.kind === 'files'
+            ? 'text/uri-list'
+            : (offer.mime || 'text/plain;charset=utf-8');
+        this._sendJSON({type: 'pull_offer', offer_id: offer.offer_id, mime});
+    }
+
+    _completeOffer(msg) {
+        if (!msg || !this._clipboard)
+            return;
+        const offer = this._pendingOffer;
+        if (!offer || msg.offer_id !== offer.offer_id) {
+            if (msg.file_path)
+                this._readIPCFile(msg.file_path);
+            return;
         }
+        this._pendingOffer = null;
+        if (msg.error) {
+            if (msg.file_path)
+                this._readIPCFile(msg.file_path);
+            return;
+        }
+        this._suppressUntilUs = GLib.get_monotonic_time() + 500000;
+        this._applyRemoteClip({
+            mime: msg.mime || (offer.kind === 'files' ? 'text/uri-list' : offer.mime),
+            text: msg.text,
+            text_fallback: msg.text_fallback || offer.text_fallback || '',
+            file_path: msg.file_path,
+            data_b64: msg.data_b64,
+        });
     }
 
     _clearLazy() {
-        if (!this._lazySource)
-            return;
-        this._lazySource.cancelAll();
-        this._lazySource = null;
+        this._pendingOffer = null;
     }
 
     _applyRemoteClip(msg) {
@@ -730,20 +548,7 @@ export default class MacBridgeExtension extends Extension {
             }));
         if (prepared.length === 0)
             return;
-        if (prepared.length === 1 || !this._selection) {
-            this._offerSingle(prepared[0]);
-            return;
-        }
-        try {
-            const source = new MacBridgeClipSource(prepared);
-            this._clipSource = source;
-            this._selection.set_owner(Meta.SelectionType.SELECTION_CLIPBOARD, source);
-            const offered = this._clipboard.get_mimetypes(St.ClipboardType.CLIPBOARD) || [];
-            if (!prepared.every(entry => offered.includes(entry.mime)))
-                this._offerSingle(prepared[0]);
-        } catch (_err) {
-            this._offerSingle(prepared[0]);
-        }
+        this._offerSingle(prepared[0]);
     }
 
     _offerSingle(entry) {
