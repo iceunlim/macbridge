@@ -121,7 +121,7 @@ docker compose pull
 docker compose up -d
 ```
 
-镜像在发布 GitHub Release 时由 GitHub Actions 推到 Docker Hub。个人账号把 Access Token 存一次：仓库 secret `DOCKERHUB_TOKEN`（Docker Hub → Account settings → Personal access tokens，权限 Read & Write，不是账号密码）。正式版推送版本号并更新 `latest`（`linux/amd64` 与 `linux/arm64`）；预发布只推版本号。第一次推送后把 Docker Hub 仓库设为 Public，服务器才能免登录拉取。
+中继镜像和两端客户端一起发布，见下文「版本发布」。仓库 secret `DOCKERHUB_TOKEN` 是 Docker Hub Access Token（Read & Write）。镜像仓库保持 Public，服务器才能免登录拉取。
 
 不用 Docker 时，在装有 Go 1.26 的机器上交叉编译，再用 systemd。服务器是 aarch64 时把 `GOARCH` 改成 `arm64`。
 
@@ -318,6 +318,19 @@ systemctl --user enable --now macbridge-linux.service
 
 **Shell 拒绝加载扩展。** `metadata.json` 只声明了 `shell-version` `51`。
 
+## 版本发布
+
+版本号只写在仓库根目录的 `VERSION`，格式是 `主版本.次版本.修订号`，预发布在后面加连字符，例如 `0.2.0-rc.1`。Mac App 的短版本用其中的数字三段。
+
+把新的 `VERSION` 推到 `main`。还没有标签 `v<VERSION>` 时，GitHub Actions 会构建这一版并创建 GitHub Release，产物都来自同一次提交：
+
+- `MacBridge_<版本>_macos_arm64.zip`、`MacBridge_<版本>_macos_amd64.zip`。ad-hoc 签名，需要 macOS 15。
+- `macbridge-linux_<版本>_linux_arm64.tar.gz`、`macbridge-linux_<版本>_linux_amd64.tar.gz`。里面是二进制、`macbridge-linux.service` 和 GNOME Shell 扩展。
+- 中继镜像 `iceunlim/macbridge-relay:<版本>`，以及 `linux/amd64` 与 `linux/arm64`。正式版同时更新 `latest` 和次版本标签（`0.2`）。预发布不改 `latest`。
+- `SHA256SUMS`。
+
+Release 说明列出相对上一版标签的提交。同一 `VERSION` 再推到 `main` 不会重新发布。要重打当前提交的产物，手动跑 Release 工作流；标签必须已经指向这个提交。
+
 ## 仓库
 
 ```text
@@ -327,8 +340,9 @@ internal/protocol/            端到端加密、帧、配对串
 internal/relay/               白名单与内存路由
 internal/linux/               D-Bus 通知、IPC、go-keyring
 proto/crypto_vectors.json     Swift 与 Go 的密码学测试向量
+VERSION                       发布版本号
 Dockerfile                    macbridge-relay 镜像
-.github/workflows/relay-image.yml  推送 Docker Hub
+.github/workflows/release.yml 版本发布
 deploy/                       Caddy 片段、systemd unit、Docker Compose
 gnome-extension/macbridge@iceunlim.github.io/
 macos-agent/                  SwiftPM 工程与 MacBridge.app 构建

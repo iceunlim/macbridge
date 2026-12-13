@@ -1,0 +1,289 @@
+# 版本发布。仓库根目录 VERSION 是唯一版本号。
+# 推到 main 时，若还没有标签 v<VERSION>，就构建并发布这一版：
+#   Mac 客户端 arm64 与 amd64、Linux 客户端 arm64 与 amd64、同版本中继镜像。
+# 正式版更新 Docker latest；版本号含连字符（如 0.2.0-rc.1）只作为预发布。
+# workflow_dispatch 仅在该标签已经指向当前提交时重打产物。
+# secret：DOCKERHUB_TOKEN（Docker Hub Access Token，Read & Write）。
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      minor: ${{ steps.version.outputs.minor }}
+      release: ${{ steps.version.outputs.release }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether this commit is a new version
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "VERSION must be semver, got: ${version:-<empty>}" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          base="${version%%-*}"
+          minor="${base%.*}"
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          release=false
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              tagged="$(git rev-parse "${tag}^{}")"
+              if [ "$tagged" != "$GITHUB_SHA" ]; then
+                echo "tag ${tag} points at ${tagged}, not ${GITHUB_SHA}. Bump VERSION." >&2
+                exit 1
+              fi
+              release=true
+            fi
+          else
+            release=true
+          fi
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "minor=${minor}"
+            echo "release=${release}"
+            echo "prerelease=${prerelease}"
+          } >> "$GITHUB_OUTPUT"
+          echo "version=${version} release=${release} prerelease=${prerelease}"
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test ./...
+
+  linux:
+    needs: [plan, test]
+    if: needs.plan.outputs.release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Package Linux client
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" \
+            go build -trimpath -ldflags='-s -w' -o "$stage/macbridge-linux" ./cmd/macbridge-linux
+          cp deploy/macbridge-linux.service "$stage/macbridge-linux.service"
+          mkdir -p "$stage/gnome-extension"
+          cp -R gnome-extension/macbridge@iceunlim.github.io "$stage/gnome-extension/"
+          mkdir -p dist
+          tar -C "$stage" -czf "dist/macbridge-linux_${VERSION}_linux_${GOARCH}.tar.gz" .
+          rm -rf "$stage"
+
+      - name: Upload Linux archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/macbridge-linux_${{ needs.plan.outputs.version }}_linux_${{ matrix.arch }}.tar.gz
+
+  macos:
+    needs: [plan, test]
+    if: needs.plan.outputs.release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+            asset: macos_arm64
+          - runner: macos-26-intel
+            arch: x86_64
+            asset: macos_amd64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build MacBridge.app
+        run: bash macos-agent/scripts/build_app.sh "${{ matrix.arch }}"
+
+      - name: Zip the app
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ditto -c -k --keepParent \
+            macos-agent/dist/MacBridge.app \
+            "dist/MacBridge_${VERSION}_${ASSET}.zip"
+
+      - name: Upload Mac archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/MacBridge_${{ needs.plan.outputs.version }}_${{ matrix.asset }}.zip
+
+  relay:
+    needs: [plan, test]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: iceunlim
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Image tags
+        id: tags
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          MINOR: ${{ needs.plan.outputs.minor }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          {
+            echo "tags<<EOF"
+            echo "iceunlim/macbridge-relay:${VERSION}"
+            echo "iceunlim/macbridge-relay:sha-${GITHUB_SHA::7}"
+            if [ "$PRERELEASE" != "true" ]; then
+              echo "iceunlim/macbridge-relay:${MINOR}"
+              echo "iceunlim/macbridge-relay:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/iceunlim/macbridge
+            org.opencontainers.image.version=${{ needs.plan.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+
+  publish:
+    needs: [plan, linux, macos, relay]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download client archives
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write checksums and release notes
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cd "$GITHUB_WORKSPACE"
+          prev="$(git tag -l 'v[0-9]*' --sort=-v:refname | grep -vx "$TAG" | head -1 || true)"
+          if [ -n "$prev" ]; then
+            commits="$(git log --pretty=format:'- %s (%h)' "${prev}..HEAD")"
+          else
+            commits="$(git log --pretty=format:'- %s (%h)')"
+          fi
+          {
+            echo "MacBridge ${VERSION}"
+            echo
+            if [ "$PRERELEASE" = "true" ]; then
+              echo "预发布。Docker 标签 \`latest\` 不更新。"
+              echo
+            fi
+            echo "这一版的产物："
+            echo
+            echo "- macOS 客户端 arm64、amd64（ad-hoc 签名，macOS 15+）"
+            echo "- Linux 客户端 arm64、amd64（\`macbridge-linux\`、systemd 用户单元、GNOME Shell 扩展）"
+            echo "- 中继镜像 \`iceunlim/macbridge-relay:${VERSION}\`（linux/amd64、linux/arm64）"
+            echo
+            echo "### 变更"
+            echo
+            echo "$commits"
+          } > notes.md
+
+      - name: Publish tag and GitHub Release
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/${TAG}"
+          fi
+          args=(dist/*)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${args[@]}" --clobber
+          else
+            create=(gh release create "$TAG" "${args[@]}" --title "MacBridge ${VERSION}" --notes-file notes.md --target "$GITHUB_SHA")
+            if [ "$PRERELEASE" = "true" ]; then
+              create+=(--prerelease)
+            fi
+            "${create[@]}"
+          fi

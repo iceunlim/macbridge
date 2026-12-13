@@ -1,21 +1,36 @@
 #!/usr/bin/env bash
+# 构建 ad-hoc 签名的 MacBridge.app。版本取自仓库根目录 VERSION。
+# 可选参数是目标架构：arm64 或 x86_64。省略时用本机架构。
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$ROOT_DIR/.." && pwd)"
 APP_NAME="MacBridge.app"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME"
+ARCH="${1:-}"
+
+VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+  echo "VERSION 必须是语义化版本，当前是: ${VERSION:-<empty>}" >&2
+  exit 1
+fi
+# Info.plist 只用数字三段。预发布后缀留在文件名和 git 标签上。
+MARKETING="${VERSION%%-*}"
 
 cd "$ROOT_DIR"
-swift build -c release
-
-BIN_PATH="$(swift build -c release --show-bin-path)/MacBridgeAgent"
+build_args=(-c release)
+if [[ -n "$ARCH" ]]; then
+  build_args+=(--arch "$ARCH")
+fi
+swift build "${build_args[@]}"
+BIN_PATH="$(swift build "${build_args[@]}" --show-bin-path)/MacBridgeAgent"
 
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/MacBridgeAgent"
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -33,9 +48,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${MARKETING}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${MARKETING}</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>
@@ -47,4 +62,4 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 PLIST
 
 codesign --force --deep --sign - "$APP_DIR"
-echo "Built and ad-hoc signed: $APP_DIR"
+echo "Built and ad-hoc signed: $APP_DIR ($MARKETING${ARCH:+ $ARCH})"

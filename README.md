@@ -121,7 +121,7 @@ docker compose pull
 docker compose up -d
 ```
 
-GitHub Actions pushes the image when a GitHub Release is published. A personal account stores one access token as the repository secret `DOCKERHUB_TOKEN` (Docker Hub → Account settings → Personal access tokens, Read & Write; not the account password). A full release pushes the version tags and updates `latest` for `linux/amd64` and `linux/arm64`. A prerelease pushes only the version tag. After the first push, set the Docker Hub repository to Public so the server can pull without logging in.
+The relay image and both clients ship together. See [Releases](#releases). The repository secret `DOCKERHUB_TOKEN` is a Docker Hub access token with Read & Write. Keep the image repository Public so the server can pull without logging in.
 
 Without Docker, cross-compile on a machine with Go 1.26 and run systemd. Use `GOARCH=arm64` when the server is aarch64.
 
@@ -318,6 +318,19 @@ Path: Docker Compose uses [`deploy/docker/relay.json`](deploy/docker/relay.json.
 
 **Shell refuses the extension.** `metadata.json` declares `shell-version` `51` only.
 
+## Releases
+
+The version lives only in `VERSION` at the repository root: `MAJOR.MINOR.PATCH`, with an optional hyphen suffix for a prerelease such as `0.2.0-rc.1`. The Mac app's short version is the numeric triple.
+
+Push the new `VERSION` to `main`. If the tag `v<VERSION>` does not exist yet, GitHub Actions builds that version and opens a GitHub Release. Every asset comes from the same commit:
+
+- `MacBridge_<version>_macos_arm64.zip` and `MacBridge_<version>_macos_amd64.zip`. Ad-hoc signed. Requires macOS 15.
+- `macbridge-linux_<version>_linux_arm64.tar.gz` and `macbridge-linux_<version>_linux_amd64.tar.gz`. Each archive contains the binary, `macbridge-linux.service`, and the GNOME Shell extension.
+- Relay image `iceunlim/macbridge-relay:<version>` for `linux/amd64` and `linux/arm64`. A full release also moves `latest` and the minor tag (`0.2`). A prerelease leaves `latest` alone.
+- `SHA256SUMS`.
+
+The release notes list commits since the previous version tag. Pushing the same `VERSION` again does not publish another release. Re-run the Release workflow to rebuild assets for the current commit; the tag must already point at that commit.
+
 ## Repository
 
 ```text
@@ -327,8 +340,9 @@ internal/protocol/            E2EE, frames, pairing strings
 internal/relay/               allowlist and in-memory routing
 internal/linux/               D-Bus notifications, IPC, go-keyring
 proto/crypto_vectors.json     Swift ↔ Go cryptographic test vectors
+VERSION                       release version
 Dockerfile                    macbridge-relay image
-.github/workflows/relay-image.yml  Docker Hub publish
+.github/workflows/release.yml versioned release
 deploy/                       Caddy snippet, systemd units, Docker Compose
 gnome-extension/macbridge@iceunlim.github.io/
 macos-agent/                  SwiftPM package and MacBridge.app build
