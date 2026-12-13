@@ -56,6 +56,8 @@ The Mac menu-bar pause stops outbound clipboard, SMS, and calls, and ignores inb
 +-------------------------------------------------------------------+
 ```
 
+Docker Compose and the systemd unit both bind the relay to `127.0.0.1:8443` on the host. Caddy terminates TLS. Port 8443 is not reachable from the network.
+
 Messages and notification databases are watched with `DispatchSource` file-system events (`DirectoryWriteWatch`, 100 ms debounce), plus a 15-second timer so a missed event is still observed. While a database is unreadable the watcher drops the file source and retries every 30 seconds. The clipboard uses a `DispatchSource` timer (300 ms) because `NSPasteboard` does not emit file events. Phone and FaceTime notices are read from that same notification database; each notification id is forwarded once.
 
 If the peer session is not up, the event is dropped. The relay does not store it for later.
@@ -80,11 +82,11 @@ Assume the VPS is honest-but-curious, or fully compromised. Defense sits on the 
 
 You need:
 
-- a Mac on macOS 15 or later, with Swift 6 (Xcode or the Command Line Tools) and Go 1.26 to cross-compile
-- a Linux VPS with systemd and a TLS 1.3 reverse proxy (the sample is Caddy)
+- a Mac on macOS 15 or later, with Swift 6 (Xcode or the Command Line Tools) and Go 1.26 to cross-compile the Linux client
+- a Linux server with rootful Docker Engine, Compose v2, a hostname pointing at that machine, and TCP 80 and 443 open
 - Linux running GNOME Shell 51 on Wayland
 
-Bring-up order: install the binaries, generate both identity keys, write `relay.json` with those public keys, start the relay, pair, start the clients, then grant Full Disk Access. The placeholders in `deploy/relay.json.example` are not valid keys; `macbridge-relay` will exit until both entries are real Base64 public keys.
+Bring-up order: prepare `deploy/docker` on the server, generate both identity keys, write those public keys into `relay.json`, run `docker compose up -d`, pair, start the clients, then grant Full Disk Access. The placeholders in `deploy/docker/relay.json.example` are not valid keys; `macbridge-relay` exits until both entries are real Base64 public keys.
 
 Clone and work from the repository root:
 
@@ -95,13 +97,39 @@ cd macbridge
 
 ### Step 1 — Public relay
 
-On the Mac (or any machine with Go 1.26):
+Install Docker Engine and Compose v2 on the Linux server. Point the hostname's A/AAAA records at that machine and open TCP 80 and 443. Do not open 8443. Do not run another listener on 80/443. Rootless Docker cannot bind those ports.
+
+On the server:
+
+```bash
+git clone --depth 1 https://github.com/iceunlim/macbridge.git
+cd macbridge/deploy/docker
+cp .env.example .env
+cp relay.json.example relay.json
+chmod 644 relay.json
+```
+
+Set `DOMAIN` in `.env`. Leave the public keys in `relay.json` for Step 3. Do not run `docker compose up` yet. Clients use `wss://<your-host>/ws`.
+
+The stack uses host networking. Caddy binds the host's ports 80 and 443, and the relay binds `127.0.0.1:8443`. Keep `listen` on that address. Do not change it to `0.0.0.0`, and do not publish a port for the relay. The image is `iceunlim/macbridge-relay`. The server pulls it; it does not compile.
+
+The first `docker compose up` is Step 3, after the public keys are real. After a later public-key edit, re-read the file from `deploy/docker` with `docker compose restart relay`. To upgrade an image that is already running:
+
+```bash
+git pull
+docker compose pull
+docker compose up -d
+```
+
+GitHub Actions pushes the image when a GitHub Release is published. A personal account stores one access token as the repository secret `DOCKERHUB_TOKEN` (Docker Hub → Account settings → Personal access tokens, Read & Write; not the account password). A full release pushes the version tags and updates `latest` for `linux/amd64` and `linux/arm64`. A prerelease pushes only the version tag. After the first push, set the Docker Hub repository to Public so the server can pull without logging in.
+
+Without Docker, cross-compile on a machine with Go 1.26 and run systemd. Use `GOARCH=arm64` when the server is aarch64.
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o macbridge-relay ./cmd/macbridge-relay
 ```
 
-Copy `macbridge-relay` to the VPS, then on the VPS:
+Copy `macbridge-relay` to the server:
 
 ```bash
 sudo install -m 0755 macbridge-relay /usr/local/bin/macbridge-relay
@@ -110,9 +138,7 @@ sudo cp deploy/macbridge-relay.service /etc/systemd/system/macbridge-relay.servi
 sudo systemctl daemon-reload
 ```
 
-Install Caddy from your distribution and add the site from [`deploy/Caddyfile.example`](deploy/Caddyfile.example). Replace `sync.yourdomain.com` with your hostname. Caddy terminates TLS and reverse-proxies to `127.0.0.1:8443`, including WebSocket upgrade. Do not publish port 8443.
-
-Leave the relay stopped until Step 3 has filled `/etc/macbridge/relay.json`. Clients use `wss://<your-host>/ws`.
+Install Caddy from your distribution and add the site from [`deploy/Caddyfile.example`](deploy/Caddyfile.example). Caddy terminates TLS and reverse-proxies to `127.0.0.1:8443`. Leave `/etc/macbridge/relay.json` for Step 3.
 
 ### Step 2 — Linux daemon and GNOME Shell extension
 
@@ -161,11 +187,17 @@ Generate the two identity keys and exchange public keys. Nothing here contacts t
 macbridge-linux init
 ```
 
-Put both public keys into `/etc/macbridge/relay.json` (see the relay example below), then start the relay and reload Caddy:
+Write both public keys into the relay config (see below). For Docker, edit `deploy/docker/relay.json`, keep `listen` at `127.0.0.1:8443`, then on the server:
 
 ```bash
-sudo systemctl enable --now macbridge-relay
+# from the directory where step 1 ran git clone
+cd macbridge/deploy/docker
+chmod 644 relay.json
+docker compose up -d
+docker compose ps
 ```
+
+For systemd, write `/etc/macbridge/relay.json`, run `sudo systemctl enable --now macbridge-relay`, and reload Caddy.
 
 `curl -fsS https://<your-host>/healthz` returns `{"status":"ok"}`.
 
@@ -258,7 +290,7 @@ Path: `$XDG_CONFIG_HOME/macbridge/config.json`, or `~/.config/macbridge/config.j
 
 ### Relay `relay.json`
 
-Path: `/etc/macbridge/relay.json`. See [`deploy/relay.json.example`](deploy/relay.json.example).
+Path: Docker Compose uses [`deploy/docker/relay.json`](deploy/docker/relay.json.example), mounted into the container at `/etc/macbridge/relay.json`. systemd uses `/etc/macbridge/relay.json` directly. See [`deploy/docker/relay.json.example`](deploy/docker/relay.json.example) and [`deploy/relay.json.example`](deploy/relay.json.example).
 
 ```json
 {
@@ -272,7 +304,7 @@ Path: `/etc/macbridge/relay.json`. See [`deploy/relay.json.example`](deploy/rela
 }
 ```
 
-`listen` defaults to `127.0.0.1:8443`. `mac` is one public key. `linux` is an array of public keys. Each Linux key has its own end-to-end session with the Mac. Restart `macbridge-relay` after editing. To add a Linux, append its public key; do not remove keys already listed.
+`listen` defaults to `127.0.0.1:8443`. Compose uses host networking, so that address is the host loopback; `0.0.0.0` would expose the plaintext relay port. `mac` is one public key. `linux` is an array of public keys. Each Linux key has its own end-to-end session with the Mac. Restart after editing: `docker compose restart relay` from `deploy/docker`, or `sudo systemctl restart macbridge-relay`. The file is not reloaded live. To add a Linux, append its public key; do not remove keys already listed. The container runs as uid 65532, so `relay.json` must be mode `644`.
 
 ## Troubleshooting
 
@@ -280,7 +312,7 @@ Path: `/etc/macbridge/relay.json`. See [`deploy/relay.json.example`](deploy/rela
 
 **Fingerprints differ.** The two public keys are not a pair. Re-copy the pairing string. Do not start trusting the relay until the `NNN-NNN` values match.
 
-**Both clients sit on "waiting for peer".** The relay allowlist must contain the current public keys, `pair_id` must match, and the relay must have been restarted after the edit. `journalctl -u macbridge-relay` shows auth rejections; it does not log message contents.
+**Both clients sit on "waiting for peer".** The relay allowlist must contain the current public keys, `pair_id` must match, and the relay must have been restarted after the edit. `journalctl -u macbridge-relay`, or `docker compose logs relay` from `deploy/docker`, shows auth rejections. It does not log message contents.
 
 **GNOME clipboard does not move, but notifications do.** Enable `macbridge@iceunlim.github.io` and confirm the user service is running: `systemctl --user status macbridge-linux`. The extension reconnects to the socket on its own. Notifications use session D-Bus and do not need the extension.
 
@@ -295,7 +327,9 @@ internal/protocol/            E2EE, frames, pairing strings
 internal/relay/               allowlist and in-memory routing
 internal/linux/               D-Bus notifications, IPC, go-keyring
 proto/crypto_vectors.json     Swift ↔ Go cryptographic test vectors
-deploy/                       Caddy snippet and systemd units
+Dockerfile                    macbridge-relay image
+.github/workflows/relay-image.yml  Docker Hub publish
+deploy/                       Caddy snippet, systemd units, Docker Compose
 gnome-extension/macbridge@iceunlim.github.io/
 macos-agent/                  SwiftPM package and MacBridge.app build
 docs/PRD.md                   product and technical design

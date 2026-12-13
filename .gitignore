@@ -11,6 +11,7 @@ macos-agent/.swiftpm/
 relay.json
 config.json
 *.key
+.env
 
 # macOS junk
 .DS_Store

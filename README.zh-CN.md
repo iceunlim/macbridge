@@ -56,6 +56,8 @@ Mac 菜单栏的暂停会停掉向外发送的剪贴板、短信和来电，并�
 +-------------------------------------------------------------------+
 ```
 
+Docker Compose 和 systemd 都让中继只听宿主机的 `127.0.0.1:8443`。TLS 在 Caddy 终结，8443 不进公网。
+
 短信库和通知库用 `DispatchSource` 文件系统事件监听（`DirectoryWriteWatch`，100 ms 去抖），另有 15 秒定时器兜底，避免漏掉一次写入。数据库暂时读不了时会停掉文件监听，每 30 秒重试。剪贴板没有文件事件，用 `DispatchSource` 定时器每 300 ms 看一次 `NSPasteboard.changeCount`。电话和 FaceTime 也从这份通知库读取，同一个通知 id 只转发一次。
 
 对端会话还没建立时，这条事件会丢掉。中继不会替你存着以后再发。
@@ -80,11 +82,11 @@ Mac 菜单栏的暂停会停掉向外发送的剪贴板、短信和来电，并�
 
 需要：
 
-- macOS 15 或更新的 Mac，以及 Swift 6（Xcode 或 Command Line Tools）和用于交叉编译的 Go 1.26
-- 一台有 systemd 的 Linux VPS，以及 TLS 1.3 反向代理（示例是 Caddy）
+- macOS 15 或更新的 Mac，以及 Swift 6（Xcode 或 Command Line Tools）和 Go 1.26（交叉编译 Linux 客户端）
+- 一台 Linux 服务器：rootful Docker Engine、Compose v2、解析到本机的域名，放行 TCP 80 和 443
 - 运行 GNOME Shell 51（Wayland）的 Linux
 
-顺序是：装好二进制，生成两端身份密钥，把公钥写进 `relay.json`，再启动中继，然后配对、启动客户端，最后授予完全磁盘访问权限。`deploy/relay.json.example` 里的占位符不是合法公钥；在两项都换成真实 Base64 公钥之前，`macbridge-relay` 会直接退出。
+顺序是：在服务器上准备 `deploy/docker`，生成两端身份密钥，把公钥写进 `relay.json`，再 `docker compose up -d`，然后配对、启动客户端，最后授予完全磁盘访问权限。`deploy/docker/relay.json.example` 里的占位符不是合法公钥；在两项都换成真实 Base64 公钥之前，`macbridge-relay` 会直接退出。
 
 克隆后在仓库根目录操作：
 
@@ -95,13 +97,39 @@ cd macbridge
 
 ### 第 1 步 — 公网中继
 
-在 Mac 上（或任何装有 Go 1.26 的机器上）：
+在 Linux 服务器上安装 Docker Engine 和 Compose v2。域名的 A/AAAA 记录指向这台机器，防火墙放行 TCP 80 和 443。不要放行 8443。这台机器上不要再跑另一个占用 80/443 的 Web 服务器。rootless Docker 绑不了 80/443，不要用。
+
+在服务器上：
+
+```bash
+git clone --depth 1 https://github.com/iceunlim/macbridge.git
+cd macbridge/deploy/docker
+cp .env.example .env
+cp relay.json.example relay.json
+chmod 644 relay.json
+```
+
+编辑 `.env` 里的 `DOMAIN`。`relay.json` 的公钥留到第 3 步再换。这一步先不要 `docker compose up`。客户端使用 `wss://<你的域名>/ws`。
+
+Compose 使用 host 网络。Caddy 直接绑定宿主机的 80/443，中继只绑定 `127.0.0.1:8443`。`listen` 保持这个地址，不要改成 `0.0.0.0`，也不要给中继加端口映射。镜像是 `iceunlim/macbridge-relay`。服务器只拉取镜像。
+
+第一次 `docker compose up` 放在第 3 步，等公钥写好再执行。改完公钥后要让进程重新读配置：在 `deploy/docker` 目录执行 `docker compose restart relay`。以后升级镜像：
+
+```bash
+git pull
+docker compose pull
+docker compose up -d
+```
+
+镜像在发布 GitHub Release 时由 GitHub Actions 推到 Docker Hub。个人账号把 Access Token 存一次：仓库 secret `DOCKERHUB_TOKEN`（Docker Hub → Account settings → Personal access tokens，权限 Read & Write，不是账号密码）。正式版推送版本号并更新 `latest`（`linux/amd64` 与 `linux/arm64`）；预发布只推版本号。第一次推送后把 Docker Hub 仓库设为 Public，服务器才能免登录拉取。
+
+不用 Docker 时，在装有 Go 1.26 的机器上交叉编译，再用 systemd。服务器是 aarch64 时把 `GOARCH` 改成 `arm64`。
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o macbridge-relay ./cmd/macbridge-relay
 ```
 
-把 `macbridge-relay` 拷到 VPS，然后在 VPS 上：
+把 `macbridge-relay` 拷到服务器：
 
 ```bash
 sudo install -m 0755 macbridge-relay /usr/local/bin/macbridge-relay
@@ -110,9 +138,7 @@ sudo cp deploy/macbridge-relay.service /etc/systemd/system/macbridge-relay.servi
 sudo systemctl daemon-reload
 ```
 
-用发行版安装 Caddy，并加入 [`deploy/Caddyfile.example`](deploy/Caddyfile.example) 里的站点。把 `sync.yourdomain.com` 换成你的域名。Caddy 终结 TLS，并把流量（含 WebSocket 升级）反代到 `127.0.0.1:8443`。不要把 8443 暴露到公网。
-
-`/etc/macbridge/relay.json` 要到第 3 步填好公钥后再启动中继。客户端使用 `wss://<你的域名>/ws`。
+用发行版安装 Caddy，并加入 [`deploy/Caddyfile.example`](deploy/Caddyfile.example) 里的站点。Caddy 终结 TLS，反代到 `127.0.0.1:8443`。`/etc/macbridge/relay.json` 到第 3 步再填。
 
 ### 第 2 步 — Linux 守护进程与 GNOME Shell 扩展
 
@@ -161,11 +187,17 @@ AGENT="macos-agent/dist/MacBridge.app/Contents/MacOS/MacBridgeAgent"
 macbridge-linux init
 ```
 
-把两把公钥写入 `/etc/macbridge/relay.json`（格式见下文），然后启动中继并重载 Caddy：
+把两把公钥写进中继配置（格式见下文）。Docker 部署编辑 `deploy/docker/relay.json`，`listen` 保持 `127.0.0.1:8443`，然后在服务器上：
 
 ```bash
-sudo systemctl enable --now macbridge-relay
+# 在第 1 步 git clone 时所在的目录执行
+cd macbridge/deploy/docker
+chmod 644 relay.json
+docker compose up -d
+docker compose ps
 ```
+
+systemd 部署则把公钥写入 `/etc/macbridge/relay.json`，执行 `sudo systemctl enable --now macbridge-relay`，并重载 Caddy。
 
 `curl -fsS https://<你的域名>/healthz` 应返回 `{"status":"ok"}`。
 
@@ -258,7 +290,7 @@ systemctl --user enable --now macbridge-linux.service
 
 ### 中继 `relay.json`
 
-路径：`/etc/macbridge/relay.json`。模板见 [`deploy/relay.json.example`](deploy/relay.json.example)。
+路径：Docker Compose 用 [`deploy/docker/relay.json`](deploy/docker/relay.json.example)，挂进容器后仍是 `/etc/macbridge/relay.json`。systemd 直接使用 `/etc/macbridge/relay.json`。模板见 [`deploy/docker/relay.json.example`](deploy/docker/relay.json.example) 与 [`deploy/relay.json.example`](deploy/relay.json.example)。
 
 ```json
 {
@@ -272,7 +304,7 @@ systemctl --user enable --now macbridge-linux.service
 }
 ```
 
-`listen` 默认 `127.0.0.1:8443`。`mac` 是一把公钥。`linux` 是公钥数组。每台 Linux 和 Mac 各有一条端到端会话。改完必须重启 `macbridge-relay`。新增一台 Linux 时把公钥追加进数组，不要删掉已经在列的密钥。Mac 上再次配对且中继与 `pair_id` 不变时，新公钥写入 `linux_pubs`。
+`listen` 默认 `127.0.0.1:8443`。Docker Compose 使用 host 网络，这个地址就是宿主机回环；改成 `0.0.0.0` 会把未加密的中继端口露到公网。`mac` 是一把公钥。`linux` 是公钥数组。每台 Linux 和 Mac 各有一条端到端会话。改完必须重启中继：在 `deploy/docker` 执行 `docker compose restart relay`，或 `sudo systemctl restart macbridge-relay`。配置文件不会被热加载。新增一台 Linux 时把公钥追加进数组，不要删掉已经在列的密钥。Mac 上再次配对且中继与 `pair_id` 不变时，新公钥写入 `linux_pubs`。容器里的中继以 uid 65532 运行，`relay.json` 需要 `chmod 644`。
 
 ## 故障排查
 
@@ -280,7 +312,7 @@ systemctl --user enable --now macbridge-linux.service
 
 **两边指纹不一致。** 两把公钥不是一对。重新复制配对串。`NNN-NNN` 对上之前，不要认为中继上的绑定是可信的。
 
-**两端都停在等待对端。** 中继白名单里必须是当前公钥，`pair_id` 必须一致，改完配置后中继必须重启过。`journalctl -u macbridge-relay` 能看到鉴权拒绝，不会记录消息内容。
+**两端都停在等待对端。** 中继白名单里必须是当前公钥，`pair_id` 必须一致，改完配置后中继必须重启过。`journalctl -u macbridge-relay`，或在 `deploy/docker` 里执行 `docker compose logs relay`，能看到鉴权拒绝，不会记录消息内容。
 
 **通知正常，剪贴板不动。** 确认已启用 `macbridge@iceunlim.github.io`，以及用户服务在跑：`systemctl --user status macbridge-linux`。扩展会自己重连套接字。通知走会话 D-Bus，不依赖扩展。
 
@@ -295,7 +327,9 @@ internal/protocol/            端到端加密、帧、配对串
 internal/relay/               白名单与内存路由
 internal/linux/               D-Bus 通知、IPC、go-keyring
 proto/crypto_vectors.json     Swift 与 Go 的密码学测试向量
-deploy/                       Caddy 片段与 systemd unit
+Dockerfile                    macbridge-relay 镜像
+.github/workflows/relay-image.yml  推送 Docker Hub
+deploy/                       Caddy 片段、systemd unit、Docker Compose
 gnome-extension/macbridge@iceunlim.github.io/
 macos-agent/                  SwiftPM 工程与 MacBridge.app 构建
 docs/PRD.md                   产品与技术设计

@@ -1,0 +1,9 @@
+# DOMAIN 来自 docker-compose 的环境变量。证书写在 caddy_data volume。
+# 中继和 Caddy 都在 host 网络里，所以反代目标是宿主机回环，不是服务名。
+{
+	admin off
+}
+
+{$DOMAIN} {
+	reverse_proxy 127.0.0.1:8443
+}

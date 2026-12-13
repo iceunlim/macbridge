@@ -1,0 +1,8 @@
+.git
+.github
+macos-agent
+gnome-extension
+docs
+deploy
+*.md
+LICENSE

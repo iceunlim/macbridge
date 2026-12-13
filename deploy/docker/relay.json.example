@@ -1,0 +1,10 @@
+{
+  "_comment": "复制为同目录的 relay.json。macbridge-relay 会忽略未知字段。listen 必须保持 127.0.0.1:8443：Compose 使用 host 网络，中继只绑定宿主机回环。容器以 uid 65532 运行，relay.json 需要 chmod 644。文件里只有公钥。",
+  "listen": "127.0.0.1:8443",
+  "pairs": {
+    "default": {
+      "mac": "<PASTE_MAC_ED25519_PUBLIC_KEY_BASE64>",
+      "linux": ["<PASTE_LINUX_ED25519_PUBLIC_KEY_BASE64>"]
+    }
+  }
+}
