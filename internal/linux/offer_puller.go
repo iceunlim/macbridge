@@ -57,7 +57,7 @@ func (p *OfferPuller) Begin(offer protocol.ClipOffer, start func() error) ([]byt
 		return p.wait(offer.OfferID, st)
 	}
 	limit := p.maxBytes()
-	if offer.Size > limit {
+	if limit > 0 && offer.Size > limit {
 		p.mu.Unlock()
 		return nil, ErrClipboardTooLarge
 	}
@@ -172,13 +172,13 @@ func (st *pullState) take(chunk *protocol.ClipChunk, body []byte, limit int64) (
 	if chunk.Seq != st.next {
 		return nil, true, errors.New("chunk sequence gap")
 	}
-	if chunk.TotalSize > limit || st.offer.Size > limit {
+	if limit > 0 && (chunk.TotalSize > limit || st.offer.Size > limit) {
 		return nil, true, ErrClipboardTooLarge
 	}
 	if st.offer.Size > 0 && chunk.TotalSize != st.offer.Size {
 		return nil, true, errors.New("chunk total does not match offer")
 	}
-	if st.got+int64(len(body)) > limit || (chunk.TotalSize > 0 && st.got+int64(len(body)) > chunk.TotalSize) {
+	if (limit > 0 && st.got+int64(len(body)) > limit) || (chunk.TotalSize > 0 && st.got+int64(len(body)) > chunk.TotalSize) {
 		return nil, true, ErrClipboardTooLarge
 	}
 	if err := st.write(body); err != nil {

@@ -18,7 +18,7 @@ import Testing
     #expect(second.first == ProtocolConst.binaryFrameVersion)
     #expect(try LANFrame.pop(&buffer) == nil)
 
-    var huge = Data([0x01, 0x00, 0x00, 0x01])
+    var huge = Data([0x04, 0x00, 0x00, 0x01])
     #expect(throws: BinaryFrameError.invalidFrame) {
         _ = try LANFrame.pop(&huge)
     }
@@ -29,12 +29,14 @@ import Testing
 }
 
 @Test func clipPlanFollowsThresholdAndCap() {
-    let threshold = ProtocolConst.lazyPullThreshold
-    #expect(ClipPlan.decide(size: threshold, cap: ProtocolConst.maxClipboardBytes) == .eager)
-    #expect(ClipPlan.decide(size: threshold + 1, cap: ProtocolConst.maxClipboardBytes) == .offer)
-    #expect(ClipPlan.decide(size: ProtocolConst.maxClipboardBytes + 1, cap: ProtocolConst.maxClipboardBytes) == .drop)
-    #expect(ClipPlan.decide(size: ProtocolConst.maxClipboardBytes + 1, cap: ProtocolConst.defaultLANMaxClipBytes) == .offer)
-    #expect(ClipPlan.decide(size: 0, cap: 100) == .drop)
+    let relay = ProtocolConst.maxClipboardBytes
+    let lan = ProtocolConst.defaultLANMaxClipBytes
+    #expect(ClipPlan.decide(size: relay, onLAN: false, relayCap: relay, lanCap: lan) == .eager)
+    #expect(ClipPlan.decide(size: relay + 1, onLAN: false, relayCap: relay, lanCap: lan) == .drop)
+    #expect(ClipPlan.decide(size: lan, onLAN: true, relayCap: relay, lanCap: lan) == .eager)
+    #expect(ClipPlan.decide(size: lan + 1, onLAN: true, relayCap: relay, lanCap: lan) == .offer)
+    #expect(ClipPlan.decide(size: 512 * 1024 * 1024, onLAN: true, relayCap: relay, lanCap: lan) == .offer)
+    #expect(ClipPlan.decide(size: 0, onLAN: true, relayCap: relay, lanCap: lan) == .drop)
 }
 
 @Test func routerSendsEachDeviceOnce() {

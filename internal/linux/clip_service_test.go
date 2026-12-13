@@ -30,7 +30,7 @@ func TestEarlyPullWarnsOnlyInsideHalfSecond(t *testing.T) {
 	}
 }
 
-func TestPublishOffersOnlyAboveThreshold(t *testing.T) {
+func TestPublishOffersOnlyOverLANDirectLimit(t *testing.T) {
 	svc := NewClipService(t.TempDir())
 	var sent []*protocol.Payload
 	var bodies [][]byte
@@ -39,23 +39,29 @@ func TestPublishOffersOnlyAboveThreshold(t *testing.T) {
 		bodies = append(bodies, append([]byte(nil), body...))
 		return nil
 	}
-	small := bytes.Repeat([]byte("a"), 100)
+	small := bytes.Repeat([]byte("a"), 1024)
 	clip := &protocol.ClipboardSync{OriginDeviceID: "linux", MIME: protocol.MIMEClipboardPlain, SHA256: protocol.SHA256Hex(small)}
-	if err := svc.Publish("linux", clip, small, true, 1024, 4096, true, send); err != nil {
+	// 中继上限内直接同步（即使大于 256 KiB 也直接同步）
+	medium := bytes.Repeat([]byte("m"), protocol.LazyPullThreshold+8)
+	clip.SHA256 = protocol.SHA256Hex(medium)
+	if err := svc.Publish("linux", clip, medium, false, int64(len(medium)), 4096, true, send); err != nil {
 		t.Fatal(err)
 	}
-	large := bytes.Repeat([]byte("b"), protocol.LazyPullThreshold+8)
-	clip.SHA256 = protocol.SHA256Hex(large)
-	if err := svc.Publish("linux", clip, large, false, int64(len(large)), 0, true, send); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Publish("linux", clip, large, false, int64(len(large))-1, 0, true, send); err == nil {
+	// 超过中继上限且不在局域网 -> 丢弃
+	if err := svc.Publish("linux", clip, medium, false, int64(len(medium))-1, 4096, true, send); err == nil {
 		t.Fatal("over relay cap must drop when LAN is down")
 	}
+	// 局域网上超过局域网直接同步上限 -> Lazy Pull
+	large := bytes.Repeat([]byte("b"), 4096+8)
+	clip.SHA256 = protocol.SHA256Hex(large)
+	if err := svc.Publish("linux", clip, large, true, 1024, 4096, true, send); err != nil {
+		t.Fatal(err)
+	}
+	_ = small
 	if len(sent) != 2 || sent[0].Type != protocol.MsgTypeClipboard || sent[1].Type != protocol.MsgTypeClipOffer {
 		t.Fatalf("sent types = %s %s", sent[0].Type, sent[1].Type)
 	}
-	if !bytes.Equal(bodies[0], small) || len(bodies[1]) != 0 || sent[1].ClipOffer == nil || !sent[1].ClipOffer.Transient {
+	if !bytes.Equal(bodies[0], medium) || len(bodies[1]) != 0 || sent[1].ClipOffer == nil || !sent[1].ClipOffer.Transient {
 		t.Fatal("offer must not inline the body")
 	}
 	if err := svc.Serve(sent[1].ClipOffer.OfferID, send); err != nil {
@@ -67,7 +73,6 @@ func TestPublishOffersOnlyAboveThreshold(t *testing.T) {
 			t.Fatalf("serve type %s", p.Type)
 		}
 	}
-	// Serve appends chunk payloads into sent, but bodies were captured alongside.
 	for i := 2; i < len(sent); i++ {
 		got = append(got, bodies[i]...)
 		if i == len(sent)-1 && (sent[i].ClipChunk == nil || !sent[i].ClipChunk.EOF) {

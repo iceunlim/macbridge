@@ -37,11 +37,19 @@ public enum ClipPlan: Equatable, Sendable {
     case offer
     case drop
 
-    /// size 不超过 256 KiB 走整包推送；更大但不超过该通道上限则发 offer；否则丢弃。
-    public static func decide(size: Int, cap: Int) -> ClipPlan {
-        if size <= 0 || cap <= 0 || size > cap { return .drop }
-        if size <= ProtocolConst.lazyPullThreshold { return .eager }
-        return .offer
+    private static let maxSingleFrameBody = ProtocolConst.maxLANFrameBytes - 1024 * 1024
+
+    /// 按通道决定直接同步、局域网 Lazy Pull 还是跳过：
+    /// - 中继：不超过中继直接同步上限直接推送，超限跳过。
+    /// - 局域网：不超过局域网直接同步上限直接推送，超限全部走不设总上限的 Lazy Pull。
+    public static func decide(size: Int, onLAN: Bool, relayCap: Int, lanCap: Int) -> ClipPlan {
+        if size <= 0 { return .drop }
+        if !onLAN {
+            let cap = min(relayCap > 0 ? relayCap : ProtocolConst.maxClipboardBytes, maxSingleFrameBody)
+            return size <= cap ? .eager : .drop
+        }
+        let eagerCap = min(lanCap > 0 ? lanCap : ProtocolConst.defaultLANMaxClipBytes, maxSingleFrameBody)
+        return size <= eagerCap ? .eager : .offer
     }
 }
 

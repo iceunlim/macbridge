@@ -48,11 +48,12 @@ const (
 	ClipKindImage = "image"
 	ClipKindFiles = "files"
 
-	MaxClipboardBytes      = 10 * 1024 * 1024  // 10 MiB，中继路径的默认单条上限
-	DefaultLANMaxClipBytes = 200 * 1024 * 1024 // 局域网直连的默认单条上限
-	LazyPullThreshold      = 256 * 1024        // 超过后改为 clip_offer，不再整包推送
+	MaxClipboardBytes      = 10 * 1024 * 1024  // 10 MiB，中继直接同步默认上限
+	DefaultLANMaxClipBytes = 50 * 1024 * 1024  // 50 MiB，局域网直接同步默认上限（超此大小走不设总上限的 Lazy Pull）
+	LazyPullThreshold      = 256 * 1024        // OfferStore/OfferPuller 落盘阈值
 	ClipChunkSize          = 64 * 1024         // clip_chunk 正文上限
-	MaxLANFrameBytes       = 16 * 1024 * 1024  // 局域网 TCP 单帧上限
+	MaxLANFrameBytes       = 64 * 1024 * 1024  // 局域网 TCP 单帧上限
+	NoClipLimit            = -1                // 局域网 Lazy Pull 不设总上限
 	MaxEnvelopeBytes       = 16 * 1024 * 1024  // 旧 JSON 信封上限，仅作兼容参考
 	MaxWSMessageBytes      = 64 * 1024 * 1024  // WebSocket 单帧上限，容纳二进制剪贴板
 	MaxDecompressedBytes   = 128 * 1024 * 1024 // 解压后硬上限，挡住 zip bomb
@@ -142,8 +143,8 @@ func boolEnabled(v *bool) bool {
 // ClipTextEnabled 报告纯文本是否同步。字段省略时为 true。
 func (s SharedSettings) ClipTextEnabled() bool { return boolEnabled(s.ClipText) }
 
-// ClipRTFEnabled 报告富文本是否同步。字段省略时为 false，避免 VSCode/浏览器带 HTML 的复制在 Linux 终端里无法粘贴。
-func (s SharedSettings) ClipRTFEnabled() bool { return s.ClipRTF != nil && *s.ClipRTF }
+// ClipRTFEnabled 报告富文本是否同步。字段省略时为 true（读取时纯文本优先于富文本，确保终端兼容）。
+func (s SharedSettings) ClipRTFEnabled() bool { return boolEnabled(s.ClipRTF) }
 
 // ClipImageEnabled 报告图片是否同步。字段省略时为 true。
 func (s SharedSettings) ClipImageEnabled() bool { return boolEnabled(s.ClipImage) }

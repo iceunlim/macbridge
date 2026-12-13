@@ -364,7 +364,7 @@ public final class ClipboardWatcher: @unchecked Sendable {
         pendingCount = -1
         pendingSince = nil
         lock.unlock()
-        readWithHandoffRetry(expectedChangeCount: current, retryDelaysMs: [0, 100, 300, 800])
+        readWithHandoffRetry(expectedChangeCount: current, retryDelaysMs: [0, 150, 400, 1000, 2000])
     }
 
     private enum Extracted {
@@ -436,29 +436,35 @@ public final class ClipboardWatcher: @unchecked Sendable {
     private func extractContent(from pb: NSPasteboard) -> Extracted {
         let sourceApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let limit = byteLimit()
+        let fits: (Int) -> Bool = { count in limit < 0 || count <= limit }
         if pb.types?.contains(.fileURL) == true {
             // Finder 复制文件时还会带文件图标（TIFF）与文件名（string）。关闭文件同步时直接停掉，不误传图标或文件名。
             guard clipFiles else { return .stop }
             if !hasOnlinePeer() { return .deferHeavy }
             if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-                guard let packed = try? ClipboardFiles.pack(urls: urls, maxBytes: limit) else {
+                do {
+                    let packed = try ClipboardFiles.pack(urls: urls, maxBytes: limit)
+                    return .ready(ClipboardContent(
+                        mime: ProtocolConst.mimeClipboardFiles,
+                        rawBytes: packed.tar,
+                        text: nil,
+                        fileNames: packed.names,
+                        sha256: packed.sha256,
+                        sourceApp: sourceApp
+                    ))
+                } catch ClipboardFileError.tooLarge, ClipboardFileError.symlinkEscape {
                     return .stop
+                } catch {
+                    // iPhone Handoff 传文件时，fileURL 出现瞬间文件可能还没落盘，交由重试阶梯再读一次。
+                    return .empty
                 }
-                return .ready(ClipboardContent(
-                    mime: ProtocolConst.mimeClipboardFiles,
-                    rawBytes: packed.tar,
-                    text: nil,
-                    fileNames: packed.names,
-                    sha256: packed.sha256,
-                    sourceApp: sourceApp
-                ))
             }
-            return .stop
+            return .empty
         }
 
         if clipImage, hasImage(pb) {
             if !hasOnlinePeer() { return .deferHeavy }
-            if let png = pb.data(forType: .png) ?? jpegPasteboardPNG(pb) ?? heicPasteboardPNG(pb), !png.isEmpty, png.count <= limit {
+            if let png = pb.data(forType: .png) ?? jpegPasteboardPNG(pb) ?? heicPasteboardPNG(pb), !png.isEmpty, fits(png.count) {
                 return .ready(ClipboardContent(
                     mime: "image/png",
                     rawBytes: png,
@@ -470,7 +476,7 @@ public final class ClipboardWatcher: @unchecked Sendable {
             if let tiff = pb.data(forType: .tiff),
                let rep = NSBitmapImageRep(data: tiff),
                let png = rep.representation(using: .png, properties: [:]),
-               !png.isEmpty, png.count <= limit {
+               !png.isEmpty, fits(png.count) {
                 return .ready(ClipboardContent(
                     mime: "image/png",
                     rawBytes: png,
@@ -482,27 +488,28 @@ public final class ClipboardWatcher: @unchecked Sendable {
             return .stop
         }
 
+        // 优先级：文件 > 图片 > 纯文本 > 富文本。同时带纯文本与 HTML 时优先同步纯文本，保证 Linux 终端/IDE/浏览器全能粘贴。
+        if clipText, let str = pb.string(forType: .string), !str.isEmpty {
+            let data = Data(str.utf8)
+            guard fits(data.count) else { return .stop }
+            return .ready(ClipboardContent(
+                mime: ProtocolConst.mimeClipboardPlain,
+                rawBytes: data,
+                text: str,
+                sha256: KeyDerivation.sha256Hex(data),
+                sourceApp: sourceApp
+            ))
+        }
+
         if clipRTF, let html = pb.string(forType: .html), !html.isEmpty {
             let data = Data(html.utf8)
-            guard data.count <= limit else { return .stop }
+            guard fits(data.count) else { return .stop }
             let plain = pb.string(forType: .string)
             return .ready(ClipboardContent(
                 mime: ProtocolConst.mimeClipboardHTML,
                 rawBytes: data,
                 text: html,
                 textFallback: plain,
-                sha256: KeyDerivation.sha256Hex(data),
-                sourceApp: sourceApp
-            ))
-        }
-
-        if clipText, let str = pb.string(forType: .string), !str.isEmpty {
-            let data = Data(str.utf8)
-            guard data.count <= limit else { return .stop }
-            return .ready(ClipboardContent(
-                mime: ProtocolConst.mimeClipboardPlain,
-                rawBytes: data,
-                text: str,
                 sha256: KeyDerivation.sha256Hex(data),
                 sourceApp: sourceApp
             ))

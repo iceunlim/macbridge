@@ -88,7 +88,7 @@ private final class SettingsFormModel: ObservableObject {
     @Published var excluded = ""
     @Published var ignored = ""
     @Published var clipText = true
-    @Published var clipRTF = false
+    @Published var clipRTF = true
     @Published var clipImage = true
     @Published var clipFiles = true
     @Published var lanDirect = true
@@ -442,15 +442,16 @@ private struct ClipboardSettings: View {
                     }
                 }
                 Toggle(L10n.text("settings.lan_direct"), isOn: $model.lanDirect)
-                LabeledContent(L10n.text("settings.lan_clip_limit")) {
-                    HStack(spacing: 8) {
-                        Text("\(model.lanMaxMiB)")
-                            .monospacedDigit()
-                            .frame(minWidth: 32, alignment: .trailing)
-                        Stepper("", value: $model.lanMaxMiB, in: 1...1024)
-                            .labelsHidden()
+                    LabeledContent(L10n.text("settings.lan_clip_limit")) {
+                        HStack(spacing: 8) {
+                            Text("\(model.lanMaxMiB)")
+                                .monospacedDigit()
+                                .frame(minWidth: 32, alignment: .trailing)
+                            Stepper("", value: $model.lanMaxMiB, in: 1...1024)
+                                .labelsHidden()
+                        }
                     }
-                }
+                    .help(L10n.text("settings.lan_clip_limit_help"))
                 Toggle(L10n.text("settings.mark_transient"), isOn: $model.markTransient)
                     .help(L10n.text("settings.mark_transient_help"))
             }

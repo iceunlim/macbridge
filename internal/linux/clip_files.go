@@ -143,10 +143,12 @@ type tarItem struct {
 }
 
 // PackClipboardFiles 把本地文件打成相对路径的 tar。sha256 用条目内容而不是 tar 头，避免两端打包差异。
+// maxBytes 为 NoClipLimit（负数）时不设总大小上限；为 0 时使用中继默认上限。
 func PackClipboardFiles(paths []string, maxBytes int64) (tarBytes []byte, names []string, sum string, err error) {
-	if maxBytes <= 0 {
+	if maxBytes == 0 {
 		maxBytes = protocol.MaxClipboardBytes
 	}
+	bounded := maxBytes > 0
 	var items []tarItem
 	seenName := map[string]struct{}{}
 	var total int64
@@ -180,7 +182,11 @@ func PackClipboardFiles(paths []string, maxBytes int64) (tarBytes []byte, names 
 		seenName[base] = struct{}{}
 		names = append(names, base)
 		if fi.IsDir() {
-			collected, n, err := collectDir(src, base, maxBytes-total)
+			budget := int64(protocol.NoClipLimit)
+			if bounded {
+				budget = maxBytes - total
+			}
+			collected, n, err := collectDir(src, base, budget)
 			if err != nil {
 				return nil, nil, "", err
 			}
@@ -195,7 +201,7 @@ func PackClipboardFiles(paths []string, maxBytes int64) (tarBytes []byte, names 
 		if err != nil {
 			return nil, nil, "", err
 		}
-		if int64(len(data)) > maxBytes-total {
+		if bounded && int64(len(data)) > maxBytes-total {
 			return nil, nil, "", ErrClipboardTooLarge
 		}
 		total += int64(len(data))
@@ -239,7 +245,7 @@ func PackClipboardFiles(paths []string, maxBytes int64) (tarBytes []byte, names 
 	if err := tw.Close(); err != nil {
 		return nil, nil, "", err
 	}
-	if int64(buf.Len()) > maxBytes && total > maxBytes {
+	if bounded && int64(buf.Len()) > maxBytes && total > maxBytes {
 		return nil, nil, "", ErrClipboardTooLarge
 	}
 	return buf.Bytes(), names, sum, nil
@@ -290,7 +296,7 @@ func collectDir(root, base string, budget int64) ([]tarItem, int64, error) {
 		if err != nil {
 			return err
 		}
-		if int64(len(data)) > budget-total {
+		if budget >= 0 && int64(len(data)) > budget-total {
 			return ErrClipboardTooLarge
 		}
 		total += int64(len(data))
@@ -353,11 +359,12 @@ func canonicalFileHash(items []tarItem) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// ExtractClipboardTar 把 tar 解到 dest。拒绝绝对路径、.. 和符号链接。
+// ExtractClipboardTar 把 tar 解到 dest。拒绝绝对路径、.. 和符号链接。maxBytes 为负数时不设大小上限。
 func ExtractClipboardTar(tarBytes []byte, dest string, maxBytes int64) ([]tarItem, error) {
-	if maxBytes <= 0 {
+	if maxBytes == 0 {
 		maxBytes = protocol.MaxClipboardBytes
 	}
+	bounded := maxBytes > 0
 	if err := os.MkdirAll(dest, 0o700); err != nil {
 		return nil, err
 	}
@@ -392,7 +399,7 @@ func ExtractClipboardTar(tarBytes []byte, dest string, maxBytes int64) ([]tarIte
 			items = append(items, tarItem{name: rel, dir: true})
 			continue
 		}
-		if hdr.Size < 0 || hdr.Size > maxBytes || total > maxBytes-hdr.Size || len(items) > 10000 {
+		if hdr.Size < 0 || (bounded && (hdr.Size > maxBytes || total > maxBytes-hdr.Size)) || len(items) > 10000 {
 			return nil, ErrClipboardTooLarge
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -499,9 +506,9 @@ func PruneCacheBatches(root string, keep int, maxAge time.Duration) error {
 	return nil
 }
 
-// BuildOutgoingClipboard 把扩展上报的剪贴板变成可加密发送的元数据和正文。
+// BuildOutgoingClipboard 把扩展上报的剪贴板变成可加密发送的元数据和正文。maxBytes 为负数时不设上限。
 func BuildOutgoingClipboard(origin string, msg IPCMessage, maxBytes int64, kinds ClipKinds) (*protocol.ClipboardSync, []byte, error) {
-	if maxBytes <= 0 {
+	if maxBytes == 0 {
 		maxBytes = protocol.MaxClipboardBytes
 	}
 	mime := msg.MIME
@@ -551,7 +558,7 @@ func BuildOutgoingClipboard(origin string, msg IPCMessage, maxBytes int64, kinds
 	if !kinds.allows(mime) {
 		return nil, nil, ErrClipboardSkipped
 	}
-	if len(payload) == 0 || int64(len(payload)) > maxBytes {
+	if len(payload) == 0 || (maxBytes > 0 && int64(len(payload)) > maxBytes) {
 		if len(payload) == 0 {
 			return nil, nil, ErrClipboardSkipped
 		}
@@ -577,7 +584,7 @@ func PresentIncomingClipboard(clip *protocol.ClipboardSync, body []byte, maxByte
 	if clip == nil || !kinds.allows(clip.MIME) {
 		return IPCMessage{}, ErrClipboardSkipped
 	}
-	if maxBytes <= 0 {
+	if maxBytes == 0 {
 		maxBytes = protocol.MaxClipboardBytes
 	}
 	raw := body
@@ -595,7 +602,7 @@ func PresentIncomingClipboard(clip *protocol.ClipboardSync, body []byte, maxByte
 	if len(raw) == 0 {
 		return IPCMessage{}, ErrClipboardSkipped
 	}
-	if int64(len(raw)) > maxBytes && clip.MIME != protocol.MIMEClipboardFiles {
+	if maxBytes > 0 && int64(len(raw)) > maxBytes && clip.MIME != protocol.MIMEClipboardFiles {
 		return IPCMessage{}, ErrClipboardTooLarge
 	}
 	if clip.MIME == protocol.MIMEClipboardFiles {

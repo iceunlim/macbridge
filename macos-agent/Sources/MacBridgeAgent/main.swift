@@ -616,14 +616,13 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func replayClipboard(to deviceID: String) {
         guard let localID = identity?.deviceID, let cfg = config else { return }
         let onLAN = lanServer?.hasSession(deviceID: deviceID) == true
-        let cap = onLAN ? cfg.lanClipLimit() : cfg.max_clip_bytes
         if !lastClipboardBody.isEmpty, lastClipboard != nil {
-            switch ClipPlan.decide(size: lastClipboardBody.count, cap: cap) {
+            switch ClipPlan.decide(size: lastClipboardBody.count, onLAN: onLAN, relayCap: cfg.max_clip_bytes, lanCap: cfg.lanClipLimit()) {
             case .eager:
                 guard let payload = ClipboardReplay.forDevice(lastClipboard, deviceID: deviceID, localDeviceID: localID) else { return }
                 router.deliver(payload: payload, body: lastClipboardBody, onlyDeviceID: deviceID)
             case .offer:
-                let offer = offerForReplay(to: deviceID, cap: cap, localID: localID)
+                let offer = offerForReplay(to: deviceID, onLAN: onLAN, localID: localID)
                 if let offer {
                     router.deliver(payload: Payload(type: ProtocolConst.msgTypeClipOffer, clip_offer: offer), onlyDeviceID: deviceID)
                 }
@@ -632,7 +631,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return
         }
-        if let offer = remoteOffer, offer.expires_at > Int64(Date().timeIntervalSince1970), offer.size <= Int64(cap) {
+        if let offer = remoteOffer, offer.expires_at > Int64(Date().timeIntervalSince1970), onLAN {
             router.deliver(payload: Payload(type: ProtocolConst.msgTypeClipOffer, clip_offer: offer), onlyDeviceID: deviceID)
         }
     }
@@ -665,7 +664,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshPullLimit() {
         guard let cfg = config else { return }
-        let cap = lanPeerIDs.get().isEmpty ? cfg.max_clip_bytes : max(cfg.max_clip_bytes, cfg.lanClipLimit())
+        // 局域网直连时 Lazy Pull 不设总上限；仅走中继时受中继直接同步上限约束。
+        let cap = lanPeerIDs.get().isEmpty ? cfg.max_clip_bytes : ProtocolConst.noClipLimit
         pullLimit.set(cap)
     }
 
@@ -771,8 +771,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var offerIDs: [String] = []
         var eagerIDs: [String] = []
         for peer in router.peers() {
-            let cap = peer.onLAN ? cfg.lanClipLimit() : cfg.max_clip_bytes
-            switch ClipPlan.decide(size: content.rawBytes.count, cap: cap) {
+            switch ClipPlan.decide(size: content.rawBytes.count, onLAN: peer.onLAN, relayCap: cfg.max_clip_bytes, lanCap: cfg.lanClipLimit()) {
             case .eager:
                 eagerIDs.append(peer.deviceID)
             case .offer:
@@ -797,8 +796,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func offerForReplay(to deviceID: String, cap: Int, localID: String) -> ClipOffer? {
-        if var offer = localOffer, offer.size <= Int64(cap), offer.expires_at > Int64(Date().timeIntervalSince1970) {
+    private func offerForReplay(to deviceID: String, onLAN: Bool, localID: String) -> ClipOffer? {
+        if var offer = localOffer, onLAN, offer.expires_at > Int64(Date().timeIntervalSince1970) {
             if offer.origin_device_id == deviceID {
                 offer.origin_device_id = localID
             }
@@ -820,7 +819,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         try? clipExchange?.store.put(offer: offer, body: lastClipboardBody)
         localOffer = offer
-        return offer.size <= Int64(cap) ? offer : nil
+        return onLAN ? offer : nil
     }
 
     private func makeOffer(content: ClipboardContent, origin: String, transient: Bool) -> ClipOffer {

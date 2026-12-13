@@ -38,7 +38,7 @@ public final class OfferPuller: @unchecked Sendable {
 
     public func wait(for offer: ClipOffer, sendPull: () -> Void) -> Result<Data, Error> {
         let limit = maxBytes()
-        if offer.size > Int64(limit) {
+        if limit > 0, offer.size > Int64(limit) {
             return .failure(OfferPullError.tooLarge)
         }
         let sem = DispatchSemaphore(value: 0)
@@ -95,7 +95,7 @@ public final class OfferPuller: @unchecked Sendable {
             finishLocked(offerID, state, .failure(OfferPullError.sequence))
             return
         }
-        if totalSize > Int64(limit) || state.got + Int64(body.count) > Int64(limit) {
+        if limit > 0, (totalSize > Int64(limit) || state.got + Int64(body.count) > Int64(limit)) {
             finishLocked(offerID, state, .failure(OfferPullError.tooLarge))
             return
         }

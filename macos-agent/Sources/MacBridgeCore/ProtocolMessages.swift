@@ -41,10 +41,11 @@ public enum ProtocolConst {
     public static let clipKindFiles = "files"
 
     public static let maxClipboardBytes = 10 * 1024 * 1024
-    public static let defaultLANMaxClipBytes = 200 * 1024 * 1024
+    public static let defaultLANMaxClipBytes = 50 * 1024 * 1024
     public static let lazyPullThreshold = 256 * 1024
     public static let clipChunkSize = 64 * 1024
-    public static let maxLANFrameBytes = 16 * 1024 * 1024
+    public static let maxLANFrameBytes = 64 * 1024 * 1024
+    public static let noClipLimit = -1
     public static let maxWSMessageBytes = 64 * 1024 * 1024
     public static let maxDecompressedBytes = 128 * 1024 * 1024
     public static let binaryCompressMin = 512
@@ -519,7 +520,7 @@ public struct SharedSettings: Codable, Sendable, Equatable {
         otp_patterns: [String],
         otp_excluded_numbers: [String],
         clip_text: Bool = true,
-        clip_rtf: Bool = false,
+        clip_rtf: Bool = true,
         clip_image: Bool = true,
         clip_files: Bool = true,
         lan_direct_enabled: Bool = true,
@@ -581,7 +582,7 @@ public struct SharedSettings: Codable, Sendable, Equatable {
         otp_patterns = try c.decodeIfPresent([String].self, forKey: .otp_patterns) ?? []
         otp_excluded_numbers = try c.decodeIfPresent([String].self, forKey: .otp_excluded_numbers) ?? []
         clip_text = try c.decodeIfPresent(Bool.self, forKey: .clip_text) ?? true
-        clip_rtf = try c.decodeIfPresent(Bool.self, forKey: .clip_rtf) ?? false
+        clip_rtf = try c.decodeIfPresent(Bool.self, forKey: .clip_rtf) ?? true
         clip_image = try c.decodeIfPresent(Bool.self, forKey: .clip_image) ?? true
         clip_files = try c.decodeIfPresent(Bool.self, forKey: .clip_files) ?? true
         lan_direct_enabled = try c.decodeIfPresent(Bool.self, forKey: .lan_direct_enabled) ?? true
@@ -711,7 +712,7 @@ public struct AgentConfig: Codable, Sendable {
         otp_patterns: [String] = [],
         otp_excluded_numbers: [String] = [],
         clip_text: Bool = true,
-        clip_rtf: Bool = false,
+        clip_rtf: Bool = true,
         clip_image: Bool = true,
         clip_files: Bool = true,
         lan_direct_enabled: Bool = true,
@@ -789,7 +790,7 @@ public struct AgentConfig: Codable, Sendable {
         otp_patterns = try container.decodeIfPresent([String].self, forKey: .otp_patterns) ?? []
         otp_excluded_numbers = try container.decodeIfPresent([String].self, forKey: .otp_excluded_numbers) ?? []
         clip_text = try container.decodeIfPresent(Bool.self, forKey: .clip_text) ?? true
-        clip_rtf = try container.decodeIfPresent(Bool.self, forKey: .clip_rtf) ?? false
+        clip_rtf = try container.decodeIfPresent(Bool.self, forKey: .clip_rtf) ?? true
         clip_image = try container.decodeIfPresent(Bool.self, forKey: .clip_image) ?? true
         clip_files = try container.decodeIfPresent(Bool.self, forKey: .clip_files) ?? true
         lan_direct_enabled = try container.decodeIfPresent(Bool.self, forKey: .lan_direct_enabled) ?? true

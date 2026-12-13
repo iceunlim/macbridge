@@ -41,9 +41,7 @@ func TestLANFrameRejectsEmptyAndOverCap(t *testing.T) {
 		t.Fatalf("empty write = %v", err)
 	}
 	var hdr [4]byte
-	hdr[0] = 0x01 // 16 MiB + 部分高位，至少大于上限
-	// 16 MiB + 1 = 0x01000001
-	hdr[0], hdr[1], hdr[2], hdr[3] = 0x01, 0x00, 0x00, 0x01
+	hdr[0], hdr[1], hdr[2], hdr[3] = 0x04, 0x00, 0x00, 0x01 // 64 MiB + 1
 	_, err := ReadLANFrame(bytes.NewReader(hdr[:]))
 	if !errors.Is(err, ErrLANFrame) {
 		t.Fatalf("over cap = %v", err)

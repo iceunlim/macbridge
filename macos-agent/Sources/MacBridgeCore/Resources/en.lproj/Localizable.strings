@@ -54,11 +54,11 @@
 "settings.relay" = "Relay address";
 "settings.test" = "Test";
 "settings.relay_invalid" = "Use ws:// or wss:// and end the path with /ws";
-"settings.clip_limit" = "Clipboard limit (MiB)";
+"settings.clip_limit" = "Relay direct limit (MiB)";
 "settings.clip_kinds" = "Types";
 "settings.clip_text" = "Plain text";
 "settings.clip_rtf" = "Rich text";
-"settings.clip_rtf_help" = "Sync HTML formatting from browsers and editors. Because GNOME clipboard exposes one MIME type at a time, pasting HTML into plain-text terminals on Linux may not work while enabled.";
+"settings.clip_rtf_help" = "Plain text takes priority when both plain text and HTML are present; HTML-only entries sync as rich text.";
 "settings.clip_image" = "Images";
 "settings.clip_files" = "Files";
 "settings.otp_patterns" = "OTP patterns";
@@ -73,7 +73,8 @@
 "settings.group_otp" = "OTP";
 "settings.group_clipboard" = "Clipboard";
 "settings.lan_direct" = "LAN direct";
-"settings.lan_clip_limit" = "LAN clipboard limit (MiB)";
+"settings.lan_clip_limit" = "LAN direct limit (MiB)";
+"settings.lan_clip_limit_help" = "Synced immediately on LAN up to this size; larger items switch to unbounded on-demand Lazy Pull.";
 "settings.mark_transient" = "Skip third-party clipboard history";
 "settings.mark_transient_help" = "When on, large clipboard items are marked transient so history apps do not pull them automatically. When off, those apps may read them immediately and add delay.";
 "settings.history_section" = "Clipboard History";

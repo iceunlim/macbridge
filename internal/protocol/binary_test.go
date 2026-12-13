@@ -198,7 +198,7 @@ func TestBinaryFrameRejectsBadVersion(t *testing.T) {
 
 func TestClipTogglesDefaultOnWhenOmitted(t *testing.T) {
 	var settings SharedSettings
-	if !settings.ClipTextEnabled() || settings.ClipRTFEnabled() || !settings.ClipImageEnabled() || !settings.ClipFilesEnabled() {
+	if !settings.ClipTextEnabled() || !settings.ClipRTFEnabled() || !settings.ClipImageEnabled() || !settings.ClipFilesEnabled() {
 		t.Fatal("omitted clip toggles must default to enabled")
 	}
 	off := false

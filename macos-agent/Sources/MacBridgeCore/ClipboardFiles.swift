@@ -28,6 +28,7 @@ public enum ClipboardFiles {
         var names: [String] = []
         var seen = Set<String>()
         var total = 0
+        let bounded = maxBytes >= 0
         for url in urls {
             let src = try resolvedTopLevel(url)
             let base = url.lastPathComponent
@@ -39,12 +40,12 @@ public enum ClipboardFiles {
                 throw ClipboardFileError.unsafePath
             }
             if isDir.boolValue {
-                let collected = try collectDirectory(src, name: base, budget: maxBytes - total)
+                let collected = try collectDirectory(src, name: base, budget: bounded ? maxBytes - total : ProtocolConst.noClipLimit)
                 total += collected.reduce(0) { $0 + $1.data.count }
                 items.append(contentsOf: collected)
             } else {
                 let data = try Data(contentsOf: src)
-                if data.count > maxBytes - total { throw ClipboardFileError.tooLarge }
+                if bounded, data.count > maxBytes - total { throw ClipboardFileError.tooLarge }
                 total += data.count
                 items.append(Item(name: base, dir: false, data: data))
             }
@@ -77,9 +78,10 @@ public enum ClipboardFiles {
         try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
         let items = try readTar(tar, maxBytes: maxBytes)
         var total = 0
+        let bounded = maxBytes >= 0
         for item in items where !item.dir {
             total += item.data.count
-            if total > maxBytes { throw ClipboardFileError.tooLarge }
+            if bounded, total > maxBytes { throw ClipboardFileError.tooLarge }
         }
         for item in items {
             let url = try urlForRelative(item.name, under: dest)
@@ -170,7 +172,7 @@ public enum ClipboardFiles {
             }
             guard values.isRegularFile == true else { continue }
             let data = try Data(contentsOf: url)
-            if data.count > budget - total { throw ClipboardFileError.tooLarge }
+            if budget >= 0, data.count > budget - total { throw ClipboardFileError.tooLarge }
             total += data.count
             items.append(Item(name: itemName, dir: false, data: data))
         }
@@ -367,9 +369,9 @@ public enum ClipboardFiles {
                 continue
             }
             guard type == UInt8(ascii: "0") || type == 0 else { throw ClipboardFileError.unsafePath }
-            if size < 0 || size > maxBytes { throw ClipboardFileError.tooLarge }
+            if size < 0 || (maxBytes >= 0 && size > maxBytes) { throw ClipboardFileError.tooLarge }
             let file = try take(raw, offset: &offset, size: size)
-            if items.filter({ !$0.dir }).reduce(0, { $0 + $1.data.count }) + file.count > maxBytes {
+            if maxBytes >= 0 && items.filter({ !$0.dir }).reduce(0, { $0 + $1.data.count }) + file.count > maxBytes {
                 throw ClipboardFileError.tooLarge
             }
             if items.count > 10000 { throw ClipboardFileError.tooLarge }

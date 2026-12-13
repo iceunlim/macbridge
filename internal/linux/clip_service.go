@@ -44,20 +44,16 @@ func NewClipService(dir string) *ClipService {
 		now:       time.Now,
 		conflicts: ScanClipboardManagers,
 	}
-	svc.maxBytes.Store(protocol.DefaultLANMaxClipBytes)
+	svc.maxBytes.Store(protocol.NoClipLimit)
 	svc.puller = NewOfferPuller(func() int64 {
-		n := svc.maxBytes.Load()
-		if n <= 0 {
-			return protocol.DefaultLANMaxClipBytes
-		}
-		return n
+		return svc.maxBytes.Load()
 	})
 	return svc
 }
 
-// SetMaxBytes 更新拉取时允许的最大字节数。非正数忽略。
+// SetMaxBytes 更新拉取时允许的最大字节数；NoClipLimit 表示局域网不设上限。
 func (s *ClipService) SetMaxBytes(n int64) {
-	if n > 0 {
+	if n != 0 {
 		s.maxBytes.Store(n)
 	}
 }
@@ -90,9 +86,9 @@ func (s *ClipService) NoteEarlyPull(offerID string) (bool, []string) {
 	return true, hits
 }
 
-// Publish 按大小和通道上限选择整包推送或 clip_offer。
+// Publish 按通道和直接同步上限选择整包推送、局域网 Lazy Pull 或跳过。
 func (s *ClipService) Publish(origin string, clip *protocol.ClipboardSync, body []byte, onLAN bool, relayCap, lanCap int64, transient bool, send func(*protocol.Payload, []byte) error) error {
-	switch ClipTransferMode(int64(len(body)), RouteCap(onLAN, relayCap, lanCap)) {
+	switch ClipTransferMode(int64(len(body)), onLAN, relayCap, lanCap) {
 	case "drop":
 		return ErrClipboardTooLarge
 	case "eager":
@@ -180,11 +176,7 @@ func (s *ClipService) Fulfill(offerID, mime string, send func(*protocol.Payload,
 	}
 	cached := cachedPull{data: data}
 	if offer.Kind == protocol.ClipKindFiles || offer.MIME == protocol.MIMEClipboardFiles {
-		limit := offer.Size
-		if limit < s.maxBytes.Load() {
-			limit = s.maxBytes.Load()
-		}
-		_, uri, names, _, matErr := MaterializeClipboardFiles(data, limit)
+		_, uri, names, _, matErr := MaterializeClipboardFiles(data, protocol.NoClipLimit)
 		if matErr != nil {
 			return IPCMessage{Type: "offer_ready", OfferID: offerID, MIME: mime, Error: matErr.Error()}
 		}

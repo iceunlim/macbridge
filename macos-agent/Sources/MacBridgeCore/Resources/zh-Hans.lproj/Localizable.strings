@@ -54,11 +54,11 @@
 "settings.relay" = "中继地址";
 "settings.test" = "测试";
 "settings.relay_invalid" = "地址需要是 ws:// 或 wss://，并且以 /ws 结尾";
-"settings.clip_limit" = "剪贴板上限（MiB）";
+"settings.clip_limit" = "中继直接同步上限（MiB）";
 "settings.clip_kinds" = "类型";
 "settings.clip_text" = "纯文本";
 "settings.clip_rtf" = "富文本";
-"settings.clip_rtf_help" = "开启后同步网页与文档的 HTML 格式。GNOME 剪贴板一次只提供一种格式，开启后在 Linux 终端等纯文本程序里粘贴代码可能会为空。";
+"settings.clip_rtf_help" = "同时包含纯文本和 HTML 时优先同步纯文本，保证 Linux 终端与编辑器正常粘贴；仅含 HTML 时同步富文本。";
 "settings.clip_image" = "图片";
 "settings.clip_files" = "文件";
 "settings.otp_patterns" = "验证码正则";
@@ -73,7 +73,8 @@
 "settings.group_otp" = "验证码";
 "settings.group_clipboard" = "剪贴板";
 "settings.lan_direct" = "局域网直连";
-"settings.lan_clip_limit" = "局域网剪贴板上限（MiB）";
+"settings.lan_clip_limit" = "局域网直接同步上限（MiB）";
+"settings.lan_clip_limit_help" = "局域网内不超过此大小直接同步；超过则改为按需拉取（不设总上限），粘贴时再流式传输。";
 "settings.mark_transient" = "跳过第三方剪贴板历史";
 "settings.mark_transient_help" = "开启后，大块剪贴板会标成临时内容，剪贴板历史工具不会自动拉取。关闭后，这些工具可能会立刻读取，从而增加同步延迟。";
 "settings.history_section" = "剪贴板历史";
